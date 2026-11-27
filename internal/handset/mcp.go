@@ -101,7 +101,7 @@ func serveProviderWithHeight(ctx context.Context, provider func(context.Context)
 			}
 			if len(profile) > 0 && profile[0] != "" {
 				if agreements == nil {
-					agreements, e = agreement.Open(profile[0], cfg.Identity, cfg.Credential.Number)
+					agreements, e = agreement.Open(profile[0], circuitIdentityToNex(cfg.Identity), cfg.Credential.Number)
 					if e != nil {
 						phone.Close()
 						phone = nil

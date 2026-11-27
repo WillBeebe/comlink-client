@@ -7,10 +7,10 @@ import (
 
 	"comlink/internal/agreement"
 
+	"github.com/WillBeebe/nexum/v2/adapter"
+	"github.com/WillBeebe/nexum/v2/nex"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
-	"nexum/adapter"
 	"nexum/circuit"
-	"nexum/nex"
 )
 
 // Go []byte fields on nex.Public marshal as base64 JSON strings rather than JSON arrays.

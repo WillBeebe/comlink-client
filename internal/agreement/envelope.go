@@ -7,8 +7,8 @@ import (
 	"encoding/json"
 	"errors"
 
-	"nexum/adapter"
-	"nexum/nex"
+	"github.com/WillBeebe/nexum/v2/adapter"
+	"github.com/WillBeebe/nexum/v2/nex"
 )
 
 const (

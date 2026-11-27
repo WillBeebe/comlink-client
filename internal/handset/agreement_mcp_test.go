@@ -4,7 +4,7 @@ import (
 	"errors"
 	"testing"
 
-	"nexum/adapter"
+	"github.com/WillBeebe/nexum/v2/adapter"
 )
 
 func TestAgreementErrorResultPreservesDiagnostic(t *testing.T) {

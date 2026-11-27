@@ -13,8 +13,8 @@ import (
 	"sync"
 	"unicode"
 
-	"nexum/adapter"
-	"nexum/nex"
+	"github.com/WillBeebe/nexum/v2/adapter"
+	"github.com/WillBeebe/nexum/v2/nex"
 )
 
 const nonceIndexStoreKey = "__nonce_index__"

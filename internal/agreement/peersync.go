@@ -10,7 +10,7 @@ import (
 	"os"
 	"path/filepath"
 
-	"nexum/adapter"
+	"github.com/WillBeebe/nexum/v2/adapter"
 )
 
 const peerSyncHeader = "COMLINKPEERSYNC1"

@@ -2,6 +2,7 @@
 package handset
 
 import (
+	"bytes"
 	"context"
 	"crypto/ecdh"
 	"crypto/tls"
@@ -18,9 +19,9 @@ import (
 
 	"comlink/internal/agreement"
 
+	"github.com/WillBeebe/nexum/v2/nex"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 	"nexum/circuit"
-	"nexum/nex"
 )
 
 type Config struct {
@@ -427,7 +428,7 @@ func (p *Phone) receive(event Event) {
 						event.Text = ""
 						if agreement.IsEnvelope(text) {
 							agreementPlain = append([]byte(nil), text...)
-							agreementSender = owner
+							agreementSender = circuitPublicToNex(owner)
 							agreements = p.agreements
 						}
 						clear(text)
@@ -499,10 +500,24 @@ func (p *Phone) acceptedPeer(call string) (nex.Public, string, error) {
 		return nex.Public{}, "", errors.New("answered call required")
 	}
 	if c.State.Caller.Number == p.Config.Credential.Number {
-		return c.State.Callee.Owner, c.State.Callee.Number, nil
+		return circuitPublicToNex(c.State.Callee.Owner), c.State.Callee.Number, nil
 	}
 	if c.State.Callee.Number == p.Config.Credential.Number {
-		return c.State.Caller.Owner, c.State.Caller.Number, nil
+		return circuitPublicToNex(c.State.Caller.Owner), c.State.Caller.Number, nil
 	}
 	return nex.Public{}, "", errors.New("answered call required")
+}
+
+func circuitPublicToNex(p circuit.Public) nex.Public {
+	return nex.Public{
+		Signing:    bytes.Clone(p.Signing),
+		Encryption: bytes.Clone(p.Encryption),
+	}
+}
+
+func circuitIdentityToNex(id circuit.Identity) nex.Identity {
+	return nex.Identity{
+		Signing:    bytes.Clone(id.Signing),
+		Encryption: bytes.Clone(id.Encryption),
+	}
 }
