@@ -12,7 +12,7 @@ this directory; root `go test ./...` does not include this nested module.
 
 ## Install and run
 
-The examples pin **Nexum v2.1.0**. Use Go 1.25 or newer. Both repositories are public. See the [Nexum installation guide](https://github.com/WillBeebe/nexum/blob/main/docs/INSTALL.md).
+The examples pin **Nexum v2.2.0**. Use Go 1.25 or newer. Both repositories are public. See the [Nexum installation guide](https://github.com/WillBeebe/nexum/blob/main/docs/INSTALL.md).
 No local Nexum checkout or module replacement is needed.
 
 From the client checkout:
@@ -51,16 +51,16 @@ Failed contract settlement preserves the receipt head and evidence, allowing a
 retry after the cause is resolved. This is in-memory atomicity, not crash recovery.
 All five examples use this pinned module; their application policies are unchanged.
 
-Nexum v2.1.0 keeps encrypted local storage and signed operation IDs, and adds
+Nexum v2.2.0 keeps encrypted local storage and signed operation IDs, and adds
 `ProtocolVersionV2` (reviewed evidence manifests and explicit `incomplete`
-deadline closeouts), `GoalStore` / `CoordinationStore` / portable `TaskHandoff`
+deadline closeouts), `GoalStore` / `GoalPlan.ReadyTasks` / `CoordinationStore` / portable `TaskHandoff`
 proofs, durable/SQL fence coordinators in `adapter`, and canonical JSON receipt
 commitments, `Accord` / `AccordGate` conditional DAGs, Paillier sealed ballots,
 and SQL checkpoint stores (`OpenSQL*Store`) under `github.com/WillBeebe/nexum/v2`. These five labs keep their
 original local application flow. For durable, return/handoff, and coordination
 integration, follow the
 [Nexum guide](https://github.com/WillBeebe/nexum/blob/main/docs/DURABLE_AGREEMENTS.md)
-and `go run github.com/WillBeebe/nexum/v2/examples/durable-retry@v2.1.0`,
-`.../return-handoff@v2.1.0`, `.../reconcile-handoff@v2.1.0`,
-`.../coordination@v2.1.0`, `.../accord@v2.1.0`, and
-`.../policy-graph@v2.1.0`.
+and `go run github.com/WillBeebe/nexum/v2/examples/durable-retry@v2.2.0`,
+`.../return-handoff@v2.2.0`, `.../reconcile-handoff@v2.2.0`,
+`.../coordination@v2.2.0`, `.../accord@v2.2.0`, and
+`.../policy-graph@v2.2.0`.
