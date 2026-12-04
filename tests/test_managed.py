@@ -1,5 +1,6 @@
 import asyncio
 import json
+import os
 from pathlib import Path
 import tempfile
 import unittest
@@ -68,7 +69,8 @@ class ManagedTests(unittest.IsolatedAsyncioTestCase):
             with self.assertRaises(FileNotFoundError):Receiver(cfg)
             self.assertFalse((self.state/'receiver-budget.json').exists())
     async def test_mcp_cancellation_stops_inflight_local_operation(self):
-        with tempfile.TemporaryDirectory(dir='/private/tmp',prefix='cl-cancel-') as d:
+        tmp_dir='/private/tmp' if os.path.isdir('/private/tmp') else ('/tmp' if os.path.isdir('/tmp') else None)
+        with tempfile.TemporaryDirectory(dir=tmp_dir,prefix='cl-cancel-') as d:
             state=Path(d)
             started=asyncio.Event();cancelled=asyncio.Event()
             class Endpoint:

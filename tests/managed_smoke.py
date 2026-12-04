@@ -91,7 +91,8 @@ async def exercise(d, endpoint, binary):
 
 def main():
     p=argparse.ArgumentParser();p.add_argument('--server',required=True);p.add_argument('--binary',required=True);p.add_argument('--switch',required=True);a=p.parse_args()
-    with tempfile.TemporaryDirectory(prefix='cl-smoke-',dir='/private/tmp') as temp:
+    tmp_dir='/private/tmp' if os.path.isdir('/private/tmp') else ('/tmp' if os.path.isdir('/tmp') else None)
+    with tempfile.TemporaryDirectory(prefix='cl-smoke-',dir=tmp_dir) as temp:
         d=Path(temp).resolve();s=socket.socket();s.bind(('127.0.0.1',0));port=s.getsockname()[1];s.close();endpoint=f'http://127.0.0.1:{port}/mcp'
         subprocess.run([a.server,'mother','--file',str(d/'issuer.json')],check=True,stdout=subprocess.DEVNULL)
         flags=['--issuer-file',str(d/'issuer.json'),'--prefix','localtst','--audience',endpoint,'--state',str(d/'authority')]

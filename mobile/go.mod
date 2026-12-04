@@ -5,7 +5,7 @@ go 1.26.0
 require comlink v0.0.0
 
 require (
-	github.com/WillBeebe/nexum/v2 v2.2.0 // indirect
+	github.com/WillBeebe/nexum/v2 v2.3.1 // indirect
 	github.com/cloudflare/circl v1.6.5 // indirect
 	github.com/dustin/go-humanize v1.0.1 // indirect
 	github.com/google/jsonschema-go v0.4.2 // indirect

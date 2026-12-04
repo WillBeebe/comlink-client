@@ -5,7 +5,7 @@ go 1.25.0
 replace nexum => ../nex
 
 require (
-	github.com/WillBeebe/nexum/v2 v2.2.0
+	github.com/WillBeebe/nexum/v2 v2.3.1
 	github.com/modelcontextprotocol/go-sdk v1.4.1
 	nexum v0.0.0
 )
