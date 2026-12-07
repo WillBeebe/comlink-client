@@ -1,3 +1,14 @@
+# 2.1.0
+
+Minor release aligned with Nexum `v2.4.0`:
+- Adds opt-in bounded multi-call concurrency (`--max-calls 1..32`, default `1`, or `max_calls` on MCP `register`) with independent per-call circuit locks and ephemeral keys, preserving single-call defaults and `native.go` iOS semantics.
+- Adds multi-witness `agreement_open` (`witnesses`, up to 8 witnesses) and `dissent_policy: "block_fast"`, plus optional signed `ExecutionAttestation` on `agreement_apply`.
+- Adds `comlink-agreement-v2` Accord and `TaskHandoff` envelopes backed by sibling encrypted `<profile>.accords` and `<profile>.handoffs` stores, exposed via `agreement_broadcast`, `accord_open`, `accord_apply`, `accord_view`, and `handoff_send`.
+- Adds transparent RAM-only SHA-256 `comlink-agree-chunk-v1` framing for signed `agree` envelopes over 60 KiB (up to 2 MiB), wiped on call teardown; `say` remains single-packet (`<= 64 KiB`).
+- Guards `scripts/build.py` (`GOWORK=off`) against local `github.com/WillBeebe/nexum/v2` replace directives in `go.mod` and pins Nexum `v2.4.0` (`57a876d2eda1d570e750c68fe593cf3b5e142152`) across root, `mobile`, and `examples`.
+
+Upgrade explicitly and keep the existing profile. Restart the MCP host so it refreshes its tool list. Requires an exchange upgraded to `v2.1.0` when requesting `max_calls > 1`. Linux and macOS, amd64 and arm64.
+
 # 2.0.1
 
 Patch release aligned with Nexum `v2.0.1`:
