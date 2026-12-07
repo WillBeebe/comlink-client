@@ -7,10 +7,11 @@ p.add_argument('--out',type=Path,required=True)
 a=p.parse_args()
 if not re.fullmatch(r'[0-9]+\.[0-9]+\.[0-9]+(?:-beta\.[0-9]+)?',a.version):raise RuntimeError('explicit semver version required')
 out=a.out.resolve();out.mkdir(parents=True,exist_ok=False)
-expected_nex='303de228016e5d05c03569d2759d74194e436a74'
+expected_nex='57a876d2eda1d570e750c68fe593cf3b5e142152'
 actual=subprocess.check_output(['git','-C',str(root.parent/'nex'),'rev-parse','HEAD'],text=True).strip()
 if actual!=expected_nex: raise RuntimeError('exact approved private Nex revision required')
 if subprocess.check_output(['git','-C',str(root.parent/'nex'),'status','--porcelain'],text=True).strip(): raise RuntimeError('clean private Nex checkout required')
+if re.search(r'(?m)^\s*replace\s+github\.com/WillBeebe/nexum/v2\b',(root/'go.mod').read_text()): raise RuntimeError('release builds must use released github.com/WillBeebe/nexum/v2 without a local replace in go.mod')
 env=dict(os.environ,CGO_ENABLED='0',GOWORK='off',GOFLAGS='-p=2')
 def run(args,**kw):return subprocess.check_output(args,cwd=root,env=env,text=True,**kw)
 modules=run(['go','list','-deps','-f','{{if .Module}}{{.Module.Path}}|{{.Module.Dir}}{{end}}','./cmd/comlink'])

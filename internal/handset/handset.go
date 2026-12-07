@@ -35,6 +35,23 @@ type liveCall struct {
 	State   circuit.State
 	Private *ecdh.PrivateKey
 	Key     []byte
+	opMu    sync.Mutex
+	chunks  *agreement.ChunkAssembler
+}
+
+// ConnectOptions configures opt-in handset behavior such as multi-call concurrency
+// (MaxCalls in 1..32, default 1).
+type ConnectOptions struct {
+	MaxCalls int
+}
+
+// BroadcastResult captures the outcome of sending agreement envelopes on one
+// answered call during Phone.BroadcastAgreements.
+type BroadcastResult struct {
+	Call          string `json:"call"`
+	EnvelopesSent int    `json:"envelopes_sent"`
+	Sent          bool   `json:"sent,omitempty"`
+	Error         string `json:"error,omitempty"`
 }
 type Event struct {
 	Type   string         `json:"type"`
@@ -44,15 +61,18 @@ type Event struct {
 	Text   string         `json:"text,omitempty"`
 }
 type Phone struct {
-	Config     Config
-	remote     *mcp.ClientSession
-	mu         sync.Mutex
-	operations sync.Mutex
-	calls      map[string]*liveCall
-	notify      func(Event)
-	done        chan struct{}
-	disconnect  sync.Once
-	agreements  *agreement.Session
+	Config       Config
+	remote       *mcp.ClientSession
+	mu           sync.Mutex
+	operations   sync.Mutex
+	dialMu       sync.Mutex
+	maxCalls     int
+	calls        map[string]*liveCall
+	notify       func(Event)
+	done         chan struct{}
+	disconnect   sync.Once
+	agreements   *agreement.Session
+	packetSubmit func(context.Context, string, string, string) error
 }
 type authTransport struct {
 	base  http.RoundTripper
@@ -78,6 +98,17 @@ func (t authTransport) RoundTrip(r *http.Request) (*http.Response, error) {
 	return t.base.RoundTrip(r)
 }
 func Connect(ctx context.Context, cfg Config, endpoint, token, ca string, notify func(Event)) (*Phone, error) {
+	return ConnectWithOptions(ctx, cfg, endpoint, token, ca, notify, ConnectOptions{})
+}
+
+func ConnectWithOptions(ctx context.Context, cfg Config, endpoint, token, ca string, notify func(Event), opts ConnectOptions) (*Phone, error) {
+	maxCalls := opts.MaxCalls
+	if maxCalls == 0 {
+		maxCalls = 1
+	}
+	if maxCalls < 1 || maxCalls > 32 {
+		return nil, errors.New("max_calls must be between 1 and 32")
+	}
 	public, e := cfg.Identity.Public()
 	if e != nil || public.ID() != cfg.Credential.Owner.ID() || cfg.Credential.Admitted(cfg.Roots) != nil {
 		return nil, errors.New("invalid endpoint identity or credential")
@@ -103,7 +134,7 @@ func Connect(ctx context.Context, cfg Config, endpoint, token, ca string, notify
 		transport.TLSClientConfig.RootCAs = roots
 	}
 	httpClient := &http.Client{Transport: authTransport{base: transport, token: strings.TrimSpace(token)}, CheckRedirect: func(*http.Request, []*http.Request) error { return errors.New("redirect refused") }}
-	p := &Phone{Config: cfg, calls: map[string]*liveCall{}, notify: notify, done: make(chan struct{})}
+	p := &Phone{Config: cfg, maxCalls: maxCalls, calls: map[string]*liveCall{}, notify: notify, done: make(chan struct{})}
 	client := mcp.NewClient(&mcp.Implementation{Name: "comlink-handset", Version: "0.1.0"}, &mcp.ClientOptions{KeepAlive: 10 * time.Second, LoggingMessageHandler: func(ctx context.Context, r *mcp.LoggingMessageRequest) {
 		if r.Params.Logger != "comlink.events" {
 			return
@@ -122,7 +153,11 @@ func Connect(ctx context.Context, cfg Config, endpoint, token, ca string, notify
 		p.Close()
 		return nil, e
 	}
-	if _, e = p.rpc(ctx, "register", map[string]any{"credential": cfg.Credential, "proof": circuit.RegistrationProof(cfg.Identity, p.remote.ID())}); e != nil {
+	regArgs := map[string]any{"credential": cfg.Credential, "proof": circuit.RegistrationProof(cfg.Identity, p.remote.ID())}
+	if maxCalls > 1 {
+		regArgs["max_calls"] = maxCalls
+	}
+	if _, e = p.rpc(ctx, "register", regArgs); e != nil {
 		p.Close()
 		return nil, e
 	}
@@ -170,18 +205,29 @@ func (p *Phone) notifyDisconnected(ids []string, first bool) {
 // Retire the session instead of forgetting the only state that could close it.
 // State changes precede unlocking; callbacks run after all operation locks.
 func (p *Phone) finishOperation(failedSubmission bool) {
+	p.finishCallOperation(&p.operations, failedSubmission)
+}
+
+func (p *Phone) finishCallOperation(lock *sync.Mutex, failedSubmission bool) {
 	if !failedSubmission {
-		p.operations.Unlock()
+		lock.Unlock()
 		return
 	}
 	ids, first := p.markDisconnected()
-	p.operations.Unlock()
+	lock.Unlock()
 	if p.remote != nil {
 		// Close waits for notification handlers. Keep it off a handler's stack;
 		// authTransport bounds the remote DELETE even if the gateway stalls.
 		go func() { _ = p.remote.Close() }()
 	}
 	p.notifyDisconnected(ids, first)
+}
+
+func (p *Phone) effectiveMaxCalls() int {
+	if p.maxCalls <= 0 {
+		return 1
+	}
+	return p.maxCalls
 }
 
 func (p *Phone) Close() {
@@ -196,6 +242,10 @@ func (p *Phone) dropCalls() []string {
 	for id, c := range p.calls {
 		clear(c.Key)
 		c.Private = nil
+		if c.chunks != nil {
+			c.chunks.Clear()
+			c.chunks = nil
+		}
 		ids = append(ids, id)
 		delete(p.calls, id)
 	}
@@ -247,9 +297,9 @@ func (p *Phone) Whois(ctx context.Context, number string) (map[string]any, error
 	return map[string]any{"online": result.Online, "credential": result.Credential}, nil
 }
 func (p *Phone) Dial(ctx context.Context, to string) (string, error) {
-	p.operations.Lock()
+	p.dialMu.Lock()
 	failedSubmission := false
-	defer func() { p.finishOperation(failedSubmission) }()
+	defer func() { p.finishCallOperation(&p.dialMu, failedSubmission) }()
 	found, e := p.Whois(ctx, to)
 	if e != nil {
 		return "", e
@@ -269,7 +319,7 @@ func (p *Phone) Dial(ctx context.Context, to string) (string, error) {
 		return "", e
 	}
 	p.mu.Lock()
-	if len(p.calls) > 0 {
+	if len(p.calls) >= p.effectiveMaxCalls() {
 		p.mu.Unlock()
 		return "", errors.New("busy")
 	}
@@ -282,11 +332,17 @@ func (p *Phone) Dial(ctx context.Context, to string) (string, error) {
 	return packet.Call, nil
 }
 func (p *Phone) Act(ctx context.Context, id, action, text string) error {
-	p.operations.Lock()
-	failedSubmission := false
-	defer func() { p.finishOperation(failedSubmission) }()
 	p.mu.Lock()
 	c := p.calls[id]
+	p.mu.Unlock()
+	if c == nil {
+		return errors.New("closed or unknown circuit")
+	}
+	c.opMu.Lock()
+	failedSubmission := false
+	defer func() { p.finishCallOperation(&c.opMu, failedSubmission) }()
+	p.mu.Lock()
+	c = p.calls[id]
 	if c == nil {
 		p.mu.Unlock()
 		return errors.New("closed or unknown circuit")
@@ -349,6 +405,10 @@ func (p *Phone) forget(id string) {
 	if c := p.calls[id]; c != nil {
 		clear(c.Key)
 		c.Private = nil
+		if c.chunks != nil {
+			c.chunks.Clear()
+			c.chunks = nil
+		}
 		delete(p.calls, id)
 	}
 	p.mu.Unlock()
@@ -367,6 +427,10 @@ func (p *Phone) receive(event Event) {
 		if c := p.calls[event.Call]; c != nil {
 			clear(c.Key)
 			c.Private = nil
+			if c.chunks != nil {
+				c.chunks.Clear()
+				c.chunks = nil
+			}
 			delete(p.calls, event.Call)
 		}
 		p.mu.Unlock()
@@ -388,7 +452,7 @@ func (p *Phone) receive(event Event) {
 	if !validType {
 		e = circuit.ErrInvalid
 	} else if event.Type == "ring" {
-		if event.State == nil || event.State.Caller.Admitted(p.Config.Roots) != nil || event.State.Callee.Owner.ID() != p.Config.Credential.Owner.ID() || event.State.Callee.Number != p.Config.Credential.Number || len(p.calls) > 0 {
+		if event.State == nil || event.State.Caller.Admitted(p.Config.Roots) != nil || event.State.Callee.Owner.ID() != p.Config.Credential.Owner.ID() || event.State.Callee.Number != p.Config.Credential.Number || len(p.calls) >= p.effectiveMaxCalls() {
 			e = circuit.ErrInvalid
 		} else {
 			var state circuit.State
@@ -424,9 +488,19 @@ func (p *Phone) receive(event Event) {
 					if e != nil {
 						break
 					}
-					if packet.Type == "agree" || agreement.IsEnvelope(text) {
+					if packet.Type == "agree" || agreement.IsEnvelope(text) || agreement.IsChunk(text) {
 						event.Text = ""
-						if agreement.IsEnvelope(text) {
+						if packet.Type == "agree" && agreement.IsChunk(text) {
+							if c.chunks == nil {
+								c.chunks = agreement.NewChunkAssembler()
+							}
+							reassembled, done, cerr := c.chunks.Feed(text)
+							if cerr == nil && done && agreement.IsEnvelope(reassembled) {
+								agreementPlain = reassembled
+								agreementSender = circuitPublicToNex(owner)
+								agreements = p.agreements
+							}
+						} else if agreement.IsEnvelope(text) {
 							agreementPlain = append([]byte(nil), text...)
 							agreementSender = circuitPublicToNex(owner)
 							agreements = p.agreements
@@ -438,6 +512,10 @@ func (p *Phone) receive(event Event) {
 				case "reject", "hangup":
 					clear(c.Key)
 					c.Private = nil
+					if c.chunks != nil {
+						c.chunks.Clear()
+						c.chunks = nil
+					}
 					delete(p.calls, packet.Call)
 				}
 			}
@@ -448,6 +526,10 @@ func (p *Phone) receive(event Event) {
 		if c := p.calls[packet.Call]; c != nil {
 			clear(c.Key)
 			c.Private = nil
+			if c.chunks != nil {
+				c.chunks.Clear()
+				c.chunks = nil
+			}
 			delete(p.calls, packet.Call)
 			closed = true
 		}
@@ -506,6 +588,76 @@ func (p *Phone) acceptedPeer(call string) (nex.Public, string, error) {
 		return circuitPublicToNex(c.State.Caller.Owner), c.State.Caller.Number, nil
 	}
 	return nex.Public{}, "", errors.New("answered call required")
+}
+
+func (p *Phone) submit(ctx context.Context, call, action, text string) error {
+	if p.packetSubmit != nil {
+		return p.packetSubmit(ctx, call, action, text)
+	}
+	return p.Act(ctx, call, action, text)
+}
+
+// SendAgreementBytes sends a signed agreement envelope over an answered call,
+// transparently splitting envelopes > 60 KiB (up to 2 MiB) into content-addressed
+// comlink-agree-chunk-v1 frames while keeping <= 60 KiB envelopes single-packet.
+func (p *Phone) SendAgreementBytes(ctx context.Context, call string, raw []byte) error {
+	frames, err := agreement.SplitForWire(raw)
+	if err != nil {
+		return err
+	}
+	for _, frame := range frames {
+		if sendErr := p.submit(ctx, call, "agree", string(frame)); sendErr != nil {
+			return sendErr
+		}
+	}
+	return nil
+}
+
+// BroadcastAgreements sends per-call agreement envelopes across multiple
+// answered calls in parallel using a bounded worker pool.
+func (p *Phone) BroadcastAgreements(ctx context.Context, targets map[string][][]byte, maxConcurrency int) map[string]BroadcastResult {
+	results := make(map[string]BroadcastResult, len(targets))
+	if len(targets) == 0 {
+		return results
+	}
+	if maxConcurrency <= 0 {
+		maxConcurrency = 8
+	}
+	if maxConcurrency > 32 {
+		maxConcurrency = 32
+	}
+	sem := make(chan struct{}, maxConcurrency)
+	var mu sync.Mutex
+	var wg sync.WaitGroup
+	for callID, envs := range targets {
+		wg.Add(1)
+		go func(cid string, list [][]byte) {
+			defer wg.Done()
+			select {
+			case sem <- struct{}{}:
+				defer func() { <-sem }()
+			case <-ctx.Done():
+				mu.Lock()
+				results[cid] = BroadcastResult{Call: cid, Error: ctx.Err().Error()}
+				mu.Unlock()
+				return
+			}
+			res := BroadcastResult{Call: cid}
+			for _, raw := range list {
+				if err := p.SendAgreementBytes(ctx, cid, raw); err != nil {
+					res.Error = err.Error()
+					break
+				}
+				res.EnvelopesSent++
+				res.Sent = true
+			}
+			mu.Lock()
+			results[cid] = res
+			mu.Unlock()
+		}(callID, envs)
+	}
+	wg.Wait()
+	return results
 }
 
 func circuitPublicToNex(p circuit.Public) nex.Public {

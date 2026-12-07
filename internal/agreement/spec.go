@@ -161,8 +161,33 @@ func ThreePartyV2(initiator, worker, witness nex.Public, purpose, outcome, scope
 // ThreePartyWithTerms builds a three-party witnessed agreement binding explicit
 // task terms, generation, deadlines, dissent policy, and artifact slots.
 func ThreePartyWithTerms(initiator, worker, witness nex.Public, purpose, outcome, scope, nonce string, terms *Terms) (nex.ProtocolSpec, error) {
-	if initiator.Validate() != nil || worker.Validate() != nil || witness.Validate() != nil || initiator.ID() == worker.ID() || initiator.ID() == witness.ID() || worker.ID() == witness.ID() {
+	return MultiPartyWithTerms(initiator, worker, []nex.Public{witness}, purpose, outcome, scope, nonce, terms)
+}
+
+// MultiPartyWithTerms builds a 2-to-10-party ProtocolSpec with 0..8 distinct
+// independent witnesses. A single witness preserves the exact ThreePartyWithTerms
+// grant ID ("witness") for wire compatibility; 2..8 witnesses use "witness-0",
+// "witness-1", ... and all are required witnesses. Supports DissentPolicy
+// "record", "block", and "block_fast".
+func MultiPartyWithTerms(initiator, worker nex.Public, witnesses []nex.Public, purpose, outcome, scope, nonce string, terms *Terms) (nex.ProtocolSpec, error) {
+	if len(witnesses) == 0 {
+		return TwoPartyWithTerms(initiator, worker, purpose, outcome, scope, nonce, terms)
+	}
+	if len(witnesses) > 8 {
 		return nex.ProtocolSpec{}, nex.ErrProtocolSpec
+	}
+	if initiator.Validate() != nil || worker.Validate() != nil || initiator.ID() == worker.ID() {
+		return nex.ProtocolSpec{}, nex.ErrProtocolSpec
+	}
+	seen := map[string]bool{
+		initiator.ID(): true,
+		worker.ID():    true,
+	}
+	for _, w := range witnesses {
+		if w.Validate() != nil || seen[w.ID()] {
+			return nex.ProtocolSpec{}, nex.ErrProtocolSpec
+		}
+		seen[w.ID()] = true
 	}
 	eff := applyTermsDefaults(nonce, terms)
 	grant := func(id string, actor nex.Public, perms ...nex.ProtocolPermission) nex.RoleGrant {
@@ -177,6 +202,27 @@ func ThreePartyWithTerms(initiator, worker, witness nex.Public, purpose, outcome
 			EvidenceObligation: eff.AcceptanceHash,
 		}
 	}
+	participants := make([]nex.Public, 0, 2+len(witnesses))
+	participants = append(participants, initiator, worker)
+	roles := make([]nex.RoleGrant, 0, 2+len(witnesses))
+	roles = append(roles,
+		grant("initiator", initiator, nex.PermitCommit, nex.PermitDecide, nex.PermitReturn),
+		grant("worker", worker, nex.PermitWork, nex.PermitReturn),
+	)
+	reqWitnesses := make([]string, 0, len(witnesses))
+	for i, w := range witnesses {
+		participants = append(participants, w)
+		reqWitnesses = append(reqWitnesses, w.ID())
+		roleID := "witness"
+		if len(witnesses) > 1 {
+			roleID = "witness-" + string(rune('0'+i))
+		}
+		roles = append(roles, grant(roleID, w, nex.PermitReview))
+	}
+	maxEvents := uint32(32)
+	if need := uint32(len(participants)*4 + 16); need > maxEvents {
+		maxEvents = need
+	}
 	spec := nex.ProtocolSpec{
 		Version:           eff.Version,
 		TaskID:            eff.TaskID,
@@ -189,15 +235,11 @@ func ThreePartyWithTerms(initiator, worker, witness nex.Public, purpose, outcome
 		AcceptanceHash:    eff.AcceptanceHash,
 		FailurePolicyHash: eff.FailurePolicyHash,
 		Initiator:         initiator.ID(),
-		Participants:      []nex.Public{initiator, worker, witness},
-		Roles: []nex.RoleGrant{
-			grant("initiator", initiator, nex.PermitCommit, nex.PermitDecide, nex.PermitReturn),
-			grant("worker", worker, nex.PermitWork, nex.PermitReturn),
-			grant("witness", witness, nex.PermitReview),
-		},
+		Participants:      participants,
+		Roles:             roles,
 		WorkByHeight:      eff.WorkByHeight,
 		ReturnByHeight:    eff.ReturnByHeight,
-		RequiredWitnesses: []string{witness.ID()},
+		RequiredWitnesses: reqWitnesses,
 		DissentPolicy:     eff.DissentPolicy,
 		Return: nex.ReturnRequirements{
 			SuccessArtifacts:   eff.SuccessArtifacts,
@@ -205,7 +247,7 @@ func ThreePartyWithTerms(initiator, worker, witness nex.Public, purpose, outcome
 			AllowedDisposition: []string{"retry", "continue", "refuse"},
 			AllowSuccessors:    true,
 		},
-		MaxEvents: 32,
+		MaxEvents: maxEvents,
 	}
 	if _, err := nex.NewProtocol(spec); err != nil {
 		return nex.ProtocolSpec{}, err

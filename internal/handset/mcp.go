@@ -38,6 +38,15 @@ func serveProvider(ctx context.Context, provider func(context.Context) (Config, 
 	return serveProviderWithHeight(ctx, provider, endpoint, ca, base, nil, profile...)
 }
 func serveProviderWithHeight(ctx context.Context, provider func(context.Context) (Config, string, error), endpoint, ca string, base mcp.Transport, heightFn func() uint64, profile ...string) error {
+	return serveProviderWithOptions(ctx, provider, endpoint, ca, base, heightFn, 1, profile...)
+}
+func serveProviderWithOptions(ctx context.Context, provider func(context.Context) (Config, string, error), endpoint, ca string, base mcp.Transport, heightFn func() uint64, defaultMaxCalls int, profile ...string) error {
+	if defaultMaxCalls <= 0 {
+		defaultMaxCalls = 1
+	}
+	if defaultMaxCalls > 32 {
+		defaultMaxCalls = 32
+	}
 	var cfg Config
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
@@ -65,9 +74,18 @@ func serveProviderWithHeight(ctx context.Context, provider func(context.Context)
 		return phone, nil
 	}
 	addAgreementTools(server, get)
-	mcp.AddTool(server, &mcp.Tool{Name: "register", Description: "Connect this endpoint's configured, Mother-signed identity. No arbitrary identity selection."}, func(ctx context.Context, r *mcp.CallToolRequest, _ struct{}) (*mcp.CallToolResult, any, error) {
+	mcp.AddTool(server, &mcp.Tool{Name: "register", Description: "Connect this endpoint's configured, Mother-signed identity. Optional max_calls (1..32, default 1) enables concurrent circuits."}, func(ctx context.Context, r *mcp.CallToolRequest, in struct {
+		MaxCalls int `json:"max_calls,omitempty"`
+	}) (*mcp.CallToolResult, any, error) {
 		if !supportsEvents(r.Session) {
 			return nil, nil, errors.New("a transient comlink.fyi/events version 1 client is required")
+		}
+		if in.MaxCalls < 0 || in.MaxCalls > 32 {
+			return nil, nil, errors.New("max_calls must be between 1 and 32")
+		}
+		mc := defaultMaxCalls
+		if in.MaxCalls > 0 {
+			mc = in.MaxCalls
 		}
 		mu.Lock()
 		defer mu.Unlock()
@@ -79,7 +97,7 @@ func serveProviderWithHeight(ctx context.Context, provider func(context.Context)
 				return nil, nil, e
 			}
 			remoteEnded := false
-			phone, e = Connect(ctx, cfg, endpoint, token, ca, func(e Event) {
+			phone, e = ConnectWithOptions(ctx, cfg, endpoint, token, ca, func(e Event) {
 				eventMu.Lock()
 				defer eventMu.Unlock()
 				if !acceptEvents || remoteEnded {
@@ -95,7 +113,7 @@ func serveProviderWithHeight(ctx context.Context, provider func(context.Context)
 				default:
 					cancel()
 				}
-			})
+			}, ConnectOptions{MaxCalls: mc})
 			if e != nil {
 				return nil, nil, e
 			}
@@ -114,7 +132,7 @@ func serveProviderWithHeight(ctx context.Context, provider func(context.Context)
 				phone.AttachAgreements(agreements)
 			}
 		}
-		return nil, map[string]string{"number": cfg.Credential.Number}, nil
+		return nil, map[string]any{"number": cfg.Credential.Number, "max_calls": phone.effectiveMaxCalls()}, nil
 	})
 	mcp.AddTool(server, &mcp.Tool{Name: "dial", Description: "Ask another connected agent for consent to a live encrypted text circuit."}, func(ctx context.Context, _ *mcp.CallToolRequest, in struct {
 		To string `json:"to"`

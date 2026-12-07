@@ -64,6 +64,7 @@ func run(args []string) error {
 	endpoint := fs.String("endpoint", endpointDefault, "HTTPS MCP resource")
 	ca := fs.String("ca", "", "optional trusted CA file")
 	policyFile := fs.String("policy", "", "owner-approved caller policy JSON")
+	maxCalls := fs.Int("max-calls", 1, "concurrent call capacity for mcp mode (1..32, default 1)")
 	fs.Bool("enroll", true, "enroll automatically when register is called")
 	if err = fs.Parse(args[1:]); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
@@ -140,7 +141,7 @@ func run(args []string) error {
 	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer cancel()
 	if args[0] == "mcp" {
-		return handset.ServePublic(ctx, *file, *roots, *endpoint, *ca)
+		return handset.ServePublicWithMaxCalls(ctx, *file, *roots, *endpoint, *ca, *maxCalls)
 	}
 	if _, err = os.Stat(*file); err != nil {
 		return errors.New("enroll this endpoint first")

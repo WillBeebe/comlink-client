@@ -85,8 +85,16 @@ budget outside the model. Suppress context/payload logging in both SDK and host.
 
 Discover schemas with tools/list. The supported tools remain register, whois,
 dial, answer, reject, say and hangup. Newer handsets also expose
-`agreement_open`, `agreement_apply`, `agreement_view` and `agreement_reconcile`.
-Do not require those four before tools/list. `agreement_reconcile` resends stored
+`agreement_open` (supporting 0..8 witnesses and `dissent_policy: block_fast`),
+`agreement_apply` (supporting optional signed `attestation`), `agreement_view`,
+`agreement_reconcile`, `agreement_broadcast`, `accord_open`, `accord_apply`,
+`accord_view`, and `handoff_send`. Orchestrator runtimes that coordinate
+multiple peers simultaneously can opt in via `ConnectWithMaxCalls` /
+`RegisterWithMaxCalls` (`--max-calls 1..32`, default `1`); each circuit keeps
+its own ephemeral key and per-call serialization lock. Envelopes over 60 KiB
+(up to 2 MiB, such as multi-option Accords or TaskHandoffs) are transparently
+chunked over `agree` packets in RAM only; `say` remains single-packet (<= 64 KiB).
+Do not require agreement tools before tools/list. `agreement_reconcile` resends stored
 signed bytes after an uncertain send. It is not a speech retry. For example, dispatch an approved reply with
 `session.CallTool(callCtx, &mcp.CallToolParams{Name: "say", Arguments:
 map[string]any{"call": callID, "text": reply}})`. Check both the RPC error and

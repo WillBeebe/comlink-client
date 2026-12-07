@@ -52,8 +52,10 @@ type Session struct {
 	self          nex.Public
 	agreementsDir string
 	store         *nex.ProtocolStore
+	accords       *nex.AccordStore
 	box           *adapter.Outbox
 	peerSync      *peerSyncStore
+	handoffs      *peerSyncStore
 	auth          *adapter.ProtocolAuthority
 }
 
@@ -77,11 +79,19 @@ func Open(profile string, identity nex.Identity, tenant string) (*Session, error
 	if err != nil {
 		return nil, err
 	}
+	accords, err := nex.OpenAccordStore(profile+".accords", key)
+	if err != nil {
+		return nil, err
+	}
 	box, err := adapter.OpenOutbox(profile+".outbox", key)
 	if err != nil {
 		return nil, err
 	}
 	peerSync, err := openPeerSyncStore(profile+".peersync", key)
+	if err != nil {
+		return nil, err
+	}
+	handoffs, err := openPeerSyncStore(profile+".handoffs", key)
 	if err != nil {
 		return nil, err
 	}
@@ -91,8 +101,10 @@ func Open(profile string, identity nex.Identity, tenant string) (*Session, error
 		self:          self,
 		agreementsDir: agreementsDir,
 		store:         store,
+		accords:       accords,
 		box:           box,
 		peerSync:      peerSync,
+		handoffs:      handoffs,
 		auth:          &adapter.ProtocolAuthority{Tenant: tenant, Store: store},
 	}
 	sess.mu.Lock()
@@ -169,18 +181,21 @@ func (s *Session) OpenWithWitnessV2(peer, witness nex.Public, purpose, outcome, 
 // enforcing exact-spec idempotency on nonce reuse and recording per-participant
 // convergence obligations for all remote participants (including witness).
 func (s *Session) OpenTerms(peer nex.Public, witness *nex.Public, purpose, outcome, scope, nonce string, terms *Terms) (adapter.AuthenticatedResponse, []byte, error) {
+	var witnesses []nex.Public
+	if witness != nil {
+		witnesses = []nex.Public{*witness}
+	}
+	return s.OpenMultiWitnessTerms(peer, witnesses, purpose, outcome, scope, nonce, terms)
+}
+
+// OpenMultiWitnessTerms opens a 2-to-10-party agreement with 0..8 distinct
+// independent witnesses and optional explicit Terms (supporting DissentPolicy
+// "record", "block", and "block_fast").
+func (s *Session) OpenMultiWitnessTerms(peer nex.Public, witnesses []nex.Public, purpose, outcome, scope, nonce string, terms *Terms) (adapter.AuthenticatedResponse, []byte, error) {
 	if err := boundedText(purpose); err != nil || boundedText(outcome) != nil || boundedText(scope) != nil || boundedText(nonce) != nil {
 		return adapter.AuthenticatedResponse{}, nil, adapter.ErrItem
 	}
-	var (
-		spec nex.ProtocolSpec
-		err  error
-	)
-	if witness != nil {
-		spec, err = ThreePartyWithTerms(s.self, peer, *witness, purpose, outcome, scope, nonce, terms)
-	} else {
-		spec, err = TwoPartyWithTerms(s.self, peer, purpose, outcome, scope, nonce, terms)
-	}
+	spec, err := MultiPartyWithTerms(s.self, peer, witnesses, purpose, outcome, scope, nonce, terms)
 	if err != nil {
 		return adapter.AuthenticatedResponse{}, nil, err
 	}
@@ -259,6 +274,7 @@ type ApplyInput struct {
 	Claims      []string
 	Inputs      []nex.NamedArtifact
 	Artifacts   []nex.NamedArtifact
+	Attestation *nex.ExecutionAttestation
 }
 
 // Apply prepares a command at most once, persists the exact signed bytes, applies
@@ -499,6 +515,15 @@ func (s *Session) IncomingWithAck(plain []byte, sender nex.Public) ([]byte, bool
 		return ackRaw, false, err
 	case kindAck:
 		return nil, true, s.incomingAckLocked(env)
+	case kindAccordOpen:
+		ackRaw, err := s.incomingAccordOpenLocked(env, plain)
+		return ackRaw, false, err
+	case kindAccordApply:
+		ackRaw, err := s.incomingAccordApplyLocked(env, plain)
+		return ackRaw, false, err
+	case kindHandoff:
+		ackRaw, err := s.incomingHandoffLocked(env)
+		return ackRaw, false, err
 	default:
 		return nil, false, adapter.ErrForeign
 	}
@@ -652,14 +677,26 @@ func (s *Session) buildSignedAckLocked(protocolID, commandHash string) ([]byte, 
 }
 
 func (s *Session) incomingAckLocked(env Envelope) error {
-	bundle, err := s.store.Export(env.ProtocolID)
-	if err != nil {
-		return adapter.ErrForeign
+	if bundle, err := s.store.Export(env.ProtocolID); err == nil {
+		if !participant(bundle.Spec, s.self.ID()) || !participant(bundle.Spec, env.Sender.ID()) {
+			return adapter.ErrForeign
+		}
+		return s.markPeerAckLocked(env.ProtocolID, env.Sender.ID(), *env.Ack)
 	}
-	if !participant(bundle.Spec, s.self.ID()) || !participant(bundle.Spec, env.Sender.ID()) {
-		return adapter.ErrForeign
+	if s.accords != nil {
+		if ab, err := s.accords.Export(env.ProtocolID); err == nil {
+			if !accordParticipant(ab.Spec, s.self.ID()) || !accordParticipant(ab.Spec, env.Sender.ID()) {
+				return adapter.ErrForeign
+			}
+			return s.markAccordPeerAckLocked(env.ProtocolID, env.Sender.ID(), *env.Ack)
+		}
 	}
-	return s.markPeerAckLocked(env.ProtocolID, env.Sender.ID(), *env.Ack)
+	if s.handoffs != nil {
+		if _, err := s.handoffs.Read("handoff_" + env.ProtocolID); err == nil {
+			return nil
+		}
+	}
+	return adapter.ErrForeign
 }
 
 func (s *Session) checkAndBindNonceLocked(nonce, protocolID string) error {
@@ -1243,10 +1280,11 @@ func fillCommand(cmd *nex.ProtocolCommand, view nex.ProtocolView, spec nex.Proto
 			return nex.ErrProtocolEvidence
 		}
 		report := &nex.WorkReport{
-			Outcome:    nex.WorkOutcome(in.Outcome),
-			Stage:      in.Stage,
-			ReasonHash: nex.Hash(in.Reason),
-			Evidence:   []string{nex.Hash(in.Reason)},
+			Outcome:     nex.WorkOutcome(in.Outcome),
+			Stage:       in.Stage,
+			ReasonHash:  nex.Hash(in.Reason),
+			Evidence:    []string{nex.Hash(in.Reason)},
+			Attestation: in.Attestation,
 		}
 		if len(in.Artifacts) > 0 {
 			evDigests := make([]string, 0, len(in.Artifacts))
@@ -1300,6 +1338,7 @@ func fillCommand(cmd *nex.ProtocolCommand, view nex.ProtocolView, spec nex.Proto
 			ReportHash:     nex.Hash(view.Report),
 			AssessmentHash: nex.Hash(in.Assessment),
 			Dissent:        in.Dissent,
+			Attestation:    in.Attestation,
 		}
 		return nil
 	case "resolve":
@@ -1451,22 +1490,25 @@ func boundedText(s string) error {
 }
 
 func storageKey(path string) ([]byte, error) {
-	raw, err := os.ReadFile(path)
-	if err == nil {
-		info, statErr := os.Lstat(path)
-		if statErr != nil {
-			return nil, statErr
+	info, statErr := os.Lstat(path)
+	if statErr == nil {
+		if !info.Mode().IsRegular() || info.Mode()&os.ModeSymlink != 0 || info.Mode().Perm()&0077 != 0 || info.Size() != 32 {
+			return nil, adapter.ErrStorageKey
 		}
-		if !info.Mode().IsRegular() || info.Mode()&os.ModeSymlink != 0 || info.Mode().Perm()&0077 != 0 || len(raw) != 32 {
+		raw, err := os.ReadFile(path)
+		if err != nil {
+			return nil, err
+		}
+		if len(raw) != 32 {
 			return nil, adapter.ErrStorageKey
 		}
 		return raw, nil
 	}
-	if !errors.Is(err, os.ErrNotExist) {
-		return nil, err
+	if !errors.Is(statErr, os.ErrNotExist) {
+		return nil, statErr
 	}
 	key := make([]byte, 32)
-	if _, err = rand.Read(key); err != nil {
+	if _, err := rand.Read(key); err != nil {
 		return nil, err
 	}
 	f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0600)

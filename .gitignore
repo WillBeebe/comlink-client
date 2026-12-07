@@ -9,3 +9,5 @@ build/
 .venv/
 .local/
 ios/*.xcodeproj/
+go.work
+go.work.sum

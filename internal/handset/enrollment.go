@@ -238,13 +238,16 @@ func Enroll(ctx context.Context, path, roots, endpoint, ca string) (Config, stri
 	return cfg, out.AccessToken, nil
 }
 func ServePublic(ctx context.Context, path, roots, endpoint, ca string) error {
+	return ServePublicWithMaxCalls(ctx, path, roots, endpoint, ca, 1)
+}
+func ServePublicWithMaxCalls(ctx context.Context, path, roots, endpoint, ca string, maxCalls int) error {
 	var release func()
 	defer func() {
 		if release != nil {
 			release()
 		}
 	}()
-	return serveProvider(ctx, func(ctx context.Context) (Config, string, error) {
+	return serveProviderWithOptions(ctx, func(ctx context.Context) (Config, string, error) {
 		if release == nil {
 			var err error
 			release, err = leaseProfile(path)
@@ -253,5 +256,5 @@ func ServePublic(ctx context.Context, path, roots, endpoint, ca string) error {
 			}
 		}
 		return Enroll(ctx, path, roots, endpoint, ca)
-	}, endpoint, ca, &mcp.IOTransport{Reader: os.Stdin, Writer: os.Stdout}, path)
+	}, endpoint, ca, &mcp.IOTransport{Reader: os.Stdin, Writer: os.Stdout}, nil, maxCalls, path)
 }
