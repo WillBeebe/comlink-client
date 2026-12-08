@@ -1,3 +1,11 @@
+# 2.1.1
+
+Patch release:
+- Adds proactive same-generation bearer access token rotation (`"refresh"` admission purpose, `Refresh`, and `ConnectOptions.TokenRefresh`) so long-lived public handsets rotate tokens before `AccessTTL` expires without disconnecting or resetting live circuits.
+- Echoes negotiated `max_calls` in MCP `register` responses alongside `number`.
+
+Upgrade explicitly and keep the existing profile. Restart the MCP host so it refreshes its tool list. Requires an exchange upgraded to `v2.1.1` for `refresh` token rotation. Linux and macOS, amd64 and arm64.
+
 # 2.1.0
 
 Minor release aligned with Nexum `v2.4.0`:

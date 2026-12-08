@@ -15,8 +15,10 @@ import (
 	"os"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
+	"comlink/internal/admission"
 	"comlink/internal/agreement"
 
 	"github.com/WillBeebe/nexum/v2/nex"
@@ -40,9 +42,11 @@ type liveCall struct {
 }
 
 // ConnectOptions configures opt-in handset behavior such as multi-call concurrency
-// (MaxCalls in 1..32, default 1).
+// (MaxCalls in 1..32, default 1) and proactive bearer token rotation before AccessTTL expires.
 type ConnectOptions struct {
-	MaxCalls int
+	MaxCalls       int
+	TokenExpiresAt time.Time
+	TokenRefresh   func(context.Context) (token string, expiresAt time.Time, err error)
 }
 
 // BroadcastResult captures the outcome of sending agreement envelopes on one
@@ -76,13 +80,26 @@ type Phone struct {
 }
 type authTransport struct {
 	base  http.RoundTripper
-	token string
+	token *atomic.Pointer[string]
+}
+
+func newTokenStore(token string) *atomic.Pointer[string] {
+	store := &atomic.Pointer[string]{}
+	trimmed := strings.TrimSpace(token)
+	store.Store(&trimmed)
+	return store
 }
 
 func (t authTransport) RoundTrip(r *http.Request) (*http.Response, error) {
 	r = r.Clone(r.Context())
 	r.Header = r.Header.Clone()
-	r.Header.Set("Authorization", "Bearer "+t.token)
+	tok := ""
+	if t.token != nil {
+		if ptr := t.token.Load(); ptr != nil {
+			tok = *ptr
+		}
+	}
+	r.Header.Set("Authorization", "Bearer "+tok)
 	if r.Method == http.MethodDelete {
 		// The SDK's graceful session Close waits for DELETE before canceling
 		// its detached transport context. Bound cleanup without timing out SSE.
@@ -133,7 +150,8 @@ func ConnectWithOptions(ctx context.Context, cfg Config, endpoint, token, ca str
 		}
 		transport.TLSClientConfig.RootCAs = roots
 	}
-	httpClient := &http.Client{Transport: authTransport{base: transport, token: strings.TrimSpace(token)}, CheckRedirect: func(*http.Request, []*http.Request) error { return errors.New("redirect refused") }}
+	tokenStore := newTokenStore(token)
+	httpClient := &http.Client{Transport: authTransport{base: transport, token: tokenStore}, CheckRedirect: func(*http.Request, []*http.Request) error { return errors.New("redirect refused") }}
 	p := &Phone{Config: cfg, maxCalls: maxCalls, calls: map[string]*liveCall{}, notify: notify, done: make(chan struct{})}
 	client := mcp.NewClient(&mcp.Implementation{Name: "comlink-handset", Version: "0.1.0"}, &mcp.ClientOptions{KeepAlive: 10 * time.Second, LoggingMessageHandler: func(ctx context.Context, r *mcp.LoggingMessageRequest) {
 		if r.Params.Logger != "comlink.events" {
@@ -162,7 +180,91 @@ func ConnectWithOptions(ctx context.Context, cfg Config, endpoint, token, ca str
 		return nil, e
 	}
 	go func() { _ = p.remote.Wait(); p.disconnected() }()
+	if opts.TokenRefresh != nil {
+		go p.runTokenRefresh(tokenStore, opts.TokenExpiresAt, opts.TokenRefresh)
+	}
 	return p, nil
+}
+
+func refreshWait(expiresAt time.Time) time.Duration {
+	if expiresAt.IsZero() {
+		return admission.AccessTTL * 7 / 10
+	}
+	rem := time.Until(expiresAt)
+	if rem <= 0 {
+		return 20 * time.Millisecond
+	}
+	wait := rem * 7 / 10
+	if wait < 20*time.Millisecond {
+		wait = 20 * time.Millisecond
+	}
+	return wait
+}
+
+func (p *Phone) runTokenRefresh(tokenStore *atomic.Pointer[string], expiresAt time.Time, refresh func(context.Context) (string, time.Time, error)) {
+	wait := refreshWait(expiresAt)
+	retry := 2 * time.Second
+	timer := time.NewTimer(wait)
+	defer timer.Stop()
+	for {
+		select {
+		case <-p.done:
+			return
+		case <-timer.C:
+		}
+		timeout := 15 * time.Second
+		if !expiresAt.IsZero() {
+			if rem := time.Until(expiresAt); rem > 0 && rem < timeout {
+				timeout = rem
+			}
+		}
+		if timeout < 100*time.Millisecond {
+			timeout = 100 * time.Millisecond
+		}
+		reqCtx, cancel := context.WithTimeout(context.Background(), timeout)
+		stopWatch := make(chan struct{})
+		go func() {
+			select {
+			case <-p.done:
+				cancel()
+			case <-stopWatch:
+			}
+		}()
+		nextToken, nextExp, err := refresh(reqCtx)
+		nextToken = strings.TrimSpace(nextToken)
+		if err == nil && nextToken != "" {
+			tokenStore.Store(&nextToken)
+			// Proactively ping so the exchange advances s.principal.ExpiresAt
+			// immediately even on idle circuits.
+			if p.remote != nil {
+				_ = p.remote.Ping(reqCtx, nil)
+			}
+		}
+		close(stopWatch)
+		cancel()
+		if err == nil && nextToken != "" {
+			expiresAt = nextExp
+			retry = 2 * time.Second
+			timer.Reset(refreshWait(expiresAt))
+			continue
+		}
+		delay := retry
+		if !expiresAt.IsZero() {
+			if rem := time.Until(expiresAt); rem > 0 && rem/3 < delay {
+				delay = rem / 3
+			}
+		}
+		if delay < 20*time.Millisecond {
+			delay = 20 * time.Millisecond
+		}
+		if retry < 15*time.Second {
+			retry *= 2
+			if retry > 15*time.Second {
+				retry = 15 * time.Second
+			}
+		}
+		timer.Reset(delay)
+	}
 }
 
 // Connected reports whether the authenticated remote session remains usable.

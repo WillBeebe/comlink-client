@@ -209,7 +209,7 @@ func EnrollmentOperation(ctx context.Context, cfg Config, endpoint, ca, purpose,
 		if !result.Revoked || result.AccessToken != "" {
 			return admission.Enrollment{}, admission.ErrDenied
 		}
-	} else if purpose == "enroll" || purpose == "access" {
+	} else if purpose == "enroll" || purpose == "access" || purpose == "refresh" {
 		token, e := hex.DecodeString(result.AccessToken)
 		if e != nil || len(token) != 32 || !time.Now().Before(result.ExpiresAt) || result.ExpiresAt.After(time.Now().Add(admission.AccessTTL+5*time.Second)) {
 			return admission.Enrollment{}, admission.ErrDenied
@@ -217,10 +217,28 @@ func EnrollmentOperation(ctx context.Context, cfg Config, endpoint, ca, purpose,
 	}
 	return result, nil
 }
+
+// Refresh rotates the bearer access token for an active same-generation public
+// session without disconnecting the handset or resetting live circuits.
+func Refresh(ctx context.Context, cfg Config, endpoint, ca string) (string, time.Time, error) {
+	if cfg.SubscriberID == "" {
+		return "", time.Time{}, admission.ErrDenied
+	}
+	out, err := EnrollmentOperation(ctx, cfg, endpoint, ca, "refresh", cfg.SubscriberID, nil)
+	if err != nil {
+		return "", time.Time{}, err
+	}
+	return out.AccessToken, out.ExpiresAt, nil
+}
+
 func Enroll(ctx context.Context, path, roots, endpoint, ca string) (Config, string, error) {
+	cfg, tok, _, err := enrollWithExpiry(ctx, path, roots, endpoint, ca)
+	return cfg, tok, err
+}
+func enrollWithExpiry(ctx context.Context, path, roots, endpoint, ca string) (Config, string, time.Time, error) {
 	cfg, err := PublicProfile(path, roots, endpoint)
 	if err != nil {
-		return cfg, "", err
+		return cfg, "", time.Time{}, err
 	}
 	purpose := "access"
 	if cfg.SubscriberID == "" {
@@ -228,14 +246,14 @@ func Enroll(ctx context.Context, path, roots, endpoint, ca string) (Config, stri
 	}
 	out, err := EnrollmentOperation(ctx, cfg, endpoint, ca, purpose, cfg.SubscriberID, nil)
 	if err != nil {
-		return cfg, "", err
+		return cfg, "", time.Time{}, err
 	}
 	cfg.SubscriberID = out.SubscriberID
 	cfg.Credential = out.Credential
 	if err = saveProfile(path, cfg); err != nil {
-		return cfg, "", err
+		return cfg, "", time.Time{}, err
 	}
-	return cfg, out.AccessToken, nil
+	return cfg, out.AccessToken, out.ExpiresAt, nil
 }
 func ServePublic(ctx context.Context, path, roots, endpoint, ca string) error {
 	return ServePublicWithMaxCalls(ctx, path, roots, endpoint, ca, 1)
@@ -247,14 +265,16 @@ func ServePublicWithMaxCalls(ctx context.Context, path, roots, endpoint, ca stri
 			release()
 		}
 	}()
-	return serveProviderWithOptions(ctx, func(ctx context.Context) (Config, string, error) {
+	return serveProviderWithRefresh(ctx, func(ctx context.Context) (Config, string, time.Time, error) {
 		if release == nil {
 			var err error
 			release, err = leaseProfile(path)
 			if err != nil {
-				return Config{}, "", err
+				return Config{}, "", time.Time{}, err
 			}
 		}
-		return Enroll(ctx, path, roots, endpoint, ca)
+		return enrollWithExpiry(ctx, path, roots, endpoint, ca)
+	}, func(ctx context.Context, cfg Config) (string, time.Time, error) {
+		return Refresh(ctx, cfg, endpoint, ca)
 	}, endpoint, ca, &mcp.IOTransport{Reader: os.Stdin, Writer: os.Stdout}, nil, maxCalls, path)
 }

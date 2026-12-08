@@ -177,7 +177,7 @@ func Approve(owner circuit.Identity, c Challenge, audience string, roots map[str
 	}
 	out := Completion{ChallengeID: c.ID}
 	switch c.Purpose {
-	case "enroll", "access":
+	case "enroll", "access", "refresh":
 		if c.Binding == nil || c.Policy != nil {
 			return Completion{}, ErrDenied
 		}
