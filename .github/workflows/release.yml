@@ -1,0 +1,84 @@
+name: Release & Test
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag to build and publish (e.g. v2.1.2)"
+        required: true
+        type: string
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Verify ORIGIN_NEX_TOKEN secret is configured
+        env:
+          ORIGIN_NEX_TOKEN: ${{ secrets.ORIGIN_NEX_TOKEN }}
+        run: |
+          if [ -z "${ORIGIN_NEX_TOKEN}" ]; then
+            echo "::error::Missing repository secret ORIGIN_NEX_TOKEN (fine-grained PAT with Contents: Read-only on WillBeebe/origin-nex)."
+            exit 1
+          fi
+
+      - name: Checkout comlink-client
+        uses: actions/checkout@v6
+        with:
+          path: comlink-client
+          ref: ${{ inputs.tag || github.ref }}
+
+      - name: Checkout sibling origin-nex at pinned revision
+        uses: actions/checkout@v6
+        with:
+          repository: WillBeebe/origin-nex
+          ref: d14c615f2e29b49c83bae1ba643489de9514ee0e
+          token: ${{ secrets.ORIGIN_NEX_TOKEN }}
+          path: nex
+
+      - name: Setup Go
+        uses: actions/setup-go@v6
+        with:
+          go-version-file: comlink-client/go.mod
+
+      - name: Vet and test Go packages
+        working-directory: comlink-client
+        env:
+          GOWORK: off
+        run: |
+          go vet ./cmd/comlink ./internal/...
+          go test -race -count=1 ./cmd/comlink ./internal/...
+
+      - name: Run Python adapter tests
+        working-directory: comlink-client
+        env:
+          PYTHONPATH: python
+        run: python3 -m unittest discover -s tests
+
+      - name: Build multi-platform client release assets
+        working-directory: comlink-client
+        env:
+          TAG_NAME: ${{ inputs.tag || github.ref_name }}
+        run: |
+          VERSION="${TAG_NAME#v}"
+          echo "TAG_NAME=${TAG_NAME}" >> "$GITHUB_ENV"
+          python3 scripts/build.py --version "${VERSION}" --out "dist/${TAG_NAME}"
+          ls -lh "dist/${TAG_NAME}"
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v3
+        with:
+          tag_name: ${{ env.TAG_NAME }}
+          name: Comlink Client ${{ env.TAG_NAME }}
+          generate_release_notes: true
+          files: |
+            comlink-client/dist/${{ env.TAG_NAME }}/comlink-linux-amd64
+            comlink-client/dist/${{ env.TAG_NAME }}/comlink-linux-arm64
+            comlink-client/dist/${{ env.TAG_NAME }}/comlink-darwin-amd64
+            comlink-client/dist/${{ env.TAG_NAME }}/comlink-darwin-arm64
+            comlink-client/dist/${{ env.TAG_NAME }}/release.json
+            comlink-client/dist/${{ env.TAG_NAME }}/THIRD_PARTY_NOTICES.txt
+            comlink-client/dist/${{ env.TAG_NAME }}/SHA256SUMS

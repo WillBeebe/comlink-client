@@ -1,3 +1,11 @@
+# 2.1.2
+
+Patch release aligned with Nexum `v2.4.2` (`d14c615f2e29b49c83bae1ba643489de9514ee0e`) and Go 1.26:
+- Bumps Go module baseline to Go 1.26 and aligns `scripts/build.py` + `go.mod` with Nexum `v2.4.2` (stdlib `crypto/hpke`, bounded store caches).
+- Adds automated GitHub Actions multi-platform release workflow (`.github/workflows/release.yml`) building `linux`/`darwin` `amd64`/`arm64` binaries, `release.json`, `THIRD_PARTY_NOTICES.txt`, and `SHA256SUMS`.
+
+Upgrade explicitly and keep the existing profile. Linux and macOS, amd64 and arm64.
+
 # 2.1.1
 
 Patch release:

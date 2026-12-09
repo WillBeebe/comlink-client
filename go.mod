@@ -5,13 +5,12 @@ go 1.26.0
 replace nexum => ../nex
 
 require (
-	github.com/WillBeebe/nexum/v2 v2.4.0
+	github.com/WillBeebe/nexum/v2 v2.4.2
 	github.com/modelcontextprotocol/go-sdk v1.4.1
 	nexum v0.0.0
 )
 
 require (
-	github.com/cloudflare/circl v1.6.5 // indirect
 	github.com/dustin/go-humanize v1.0.1 // indirect
 	github.com/google/jsonschema-go v0.4.2 // indirect
 	github.com/google/uuid v1.6.0 // indirect

@@ -7,7 +7,7 @@ p.add_argument('--out',type=Path,required=True)
 a=p.parse_args()
 if not re.fullmatch(r'[0-9]+\.[0-9]+\.[0-9]+(?:-beta\.[0-9]+)?',a.version):raise RuntimeError('explicit semver version required')
 out=a.out.resolve();out.mkdir(parents=True,exist_ok=False)
-expected_nex='57a876d2eda1d570e750c68fe593cf3b5e142152'
+expected_nex='d14c615f2e29b49c83bae1ba643489de9514ee0e'
 actual=subprocess.check_output(['git','-C',str(root.parent/'nex'),'rev-parse','HEAD'],text=True).strip()
 if actual!=expected_nex: raise RuntimeError('exact approved private Nex revision required')
 if subprocess.check_output(['git','-C',str(root.parent/'nex'),'status','--porcelain'],text=True).strip(): raise RuntimeError('clean private Nex checkout required')

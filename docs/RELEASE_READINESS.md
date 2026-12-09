@@ -23,7 +23,7 @@ Changing this repository's visibility does not authorize their publication.
 ## Reproduce a private beta
 
 With an authorized, clean sibling Nex checkout at
-`57a876d2eda1d570e750c68fe593cf3b5e142152`, Go 1.25 or newer, and this checkout:
+`d14c615f2e29b49c83bae1ba643489de9514ee0e`, Go 1.26 or newer, and this checkout:
 
 ```sh
 go test ./cmd/comlink

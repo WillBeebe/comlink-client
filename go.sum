@@ -1,7 +1,5 @@
-github.com/WillBeebe/nexum/v2 v2.4.0 h1:MvVXUtSqHDp0QDt/CSuzdcGiB4kWr9VbwAn/Ki9AbT0=
-github.com/WillBeebe/nexum/v2 v2.4.0/go.mod h1:HvbmMklnelG1CTH8/8gw/vrnac9baBK+6yhWSYrCzKI=
-github.com/cloudflare/circl v1.6.5 h1:O64F26HEqNhznd/hrC5KZXVKYuKM2rx4deZDTc4ihQA=
-github.com/cloudflare/circl v1.6.5/go.mod h1:h5LNyxAc5nTue9DS5jT+48en2PSDYt3zdGnz5OstK6c=
+github.com/WillBeebe/nexum/v2 v2.4.2 h1:8uKpoZabXl7vbJni79YBqxZROiV+o+R7+TCljvJPbB0=
+github.com/WillBeebe/nexum/v2 v2.4.2/go.mod h1:TIzcYyiWBpFEkBsPDnuMJkEanmUdWOZ96VdprLneffQ=
 github.com/davecgh/go-spew v1.1.0/go.mod h1:J7Y8YcW2NihsgmVo/mv3lAwl/skON4iLHjSsI+c5H38=
 github.com/davecgh/go-spew v1.1.1 h1:vj9j/u1bqnvCEfJOwUhtlOARqs3+rkHYY13jYWTU97c=
 github.com/davecgh/go-spew v1.1.1/go.mod h1:J7Y8YcW2NihsgmVo/mv3lAwl/skON4iLHjSsI+c5H38=
