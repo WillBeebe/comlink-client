@@ -2,13 +2,18 @@
 package handset
 
 import (
-	"bytes"
+	"comlink/internal/admission"
+	"comlink/internal/agreement"
+	"comlink/internal/delivery"
+	"comlink/internal/introduction"
 	"context"
 	"crypto/ecdh"
 	"crypto/tls"
 	"crypto/x509"
 	"encoding/json"
 	"errors"
+	"io"
+	"log/slog"
 	"net"
 	"net/http"
 	"net/url"
@@ -18,20 +23,23 @@ import (
 	"sync/atomic"
 	"time"
 
-	"comlink/internal/admission"
-	"comlink/internal/agreement"
-
+	"github.com/WillBeebe/nexum/v2/circuit"
 	"github.com/WillBeebe/nexum/v2/nex"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
-	"github.com/WillBeebe/nexum/v2/circuit"
+)
+
+const (
+	DefaultMaxCalls = 1
+	MaxCallsLimit   = 128
 )
 
 type Config struct {
-	SubscriberID string             `json:"subscriber_id,omitempty"`
-	Audience     string             `json:"audience,omitempty"`
-	Identity     circuit.Identity   `json:"identity"`
-	Credential   circuit.Credential `json:"credential"`
-	Roots        map[string]string  `json:"roots"`
+	Introduction *introduction.Profile `json:"introduction,omitempty"`
+	SubscriberID string                `json:"subscriber_id,omitempty"`
+	Audience     string                `json:"audience,omitempty"`
+	Identity     circuit.Identity      `json:"identity"`
+	Credential   circuit.Credential    `json:"credential"`
+	Roots        map[string]string     `json:"roots"`
 }
 type liveCall struct {
 	State   circuit.State
@@ -41,9 +49,11 @@ type liveCall struct {
 	chunks  *agreement.ChunkAssembler
 }
 
-// ConnectOptions configures opt-in handset behavior such as multi-call concurrency
-// (MaxCalls in 1..32, default 1) and proactive bearer token rotation before AccessTTL expires.
+// ConnectOptions configures optional handset behavior such as HTTP status
+// observation, opt-in multi-call concurrency (MaxCalls in 1..128, default 1),
+// and proactive bearer token rotation before AccessTTL expires.
 type ConnectOptions struct {
+	Observe        func(int)
 	MaxCalls       int
 	TokenExpiresAt time.Time
 	TokenRefresh   func(context.Context) (token string, expiresAt time.Time, err error)
@@ -52,11 +62,12 @@ type ConnectOptions struct {
 // BroadcastResult captures the outcome of sending agreement envelopes on one
 // answered call during Phone.BroadcastAgreements.
 type BroadcastResult struct {
-	Call          string `json:"call"`
-	EnvelopesSent int    `json:"envelopes_sent"`
-	Sent          bool   `json:"sent,omitempty"`
-	Error         string `json:"error,omitempty"`
+	Call          string             `json:"call"`
+	EnvelopesSent int                `json:"envelopes_sent"`
+	Delivery      *delivery.Envelope `json:"delivery,omitempty"`
+	Error         string             `json:"error,omitempty"`
 }
+
 type Event struct {
 	Type   string         `json:"type"`
 	Call   string         `json:"call,omitempty"`
@@ -67,20 +78,25 @@ type Event struct {
 type Phone struct {
 	Config       Config
 	remote       *mcp.ClientSession
+	transport    *http.Transport
 	mu           sync.Mutex
 	operations   sync.Mutex
 	dialMu       sync.Mutex
 	maxCalls     int
 	calls        map[string]*liveCall
 	notify       func(Event)
+	agreements   *agreement.Session
+	packetSubmit func(context.Context, string, string, string) (delivery.Envelope, error)
 	done         chan struct{}
 	disconnect   sync.Once
-	agreements   *agreement.Session
-	packetSubmit func(context.Context, string, string, string) error
 }
+
+type packetStatusKey struct{}
+
 type authTransport struct {
-	base  http.RoundTripper
-	token *atomic.Pointer[string]
+	base    http.RoundTripper
+	token   *atomic.Pointer[string]
+	observe func(int)
 }
 
 func newTokenStore(token string) *atomic.Pointer[string] {
@@ -112,19 +128,43 @@ func (t authTransport) RoundTrip(r *http.Request) (*http.Response, error) {
 		}
 		return response, err
 	}
-	return t.base.RoundTrip(r)
+	response, err := t.base.RoundTrip(r)
+	status, record := 0, false
+	if response != nil {
+		status, record = response.StatusCode, true
+	} else if r.Context().Err() == nil {
+		status, record = 0, true
+	}
+	if record {
+		if st, ok := r.Context().Value(packetStatusKey{}).(*atomic.Int32); ok {
+			st.Store(int32(status))
+		}
+		if t.observe != nil {
+			t.observe(status)
+		}
+	}
+	return response, err
 }
 func Connect(ctx context.Context, cfg Config, endpoint, token, ca string, notify func(Event)) (*Phone, error) {
 	return ConnectWithOptions(ctx, cfg, endpoint, token, ca, notify, ConnectOptions{})
 }
 
+// ConnectObserved optionally counts transport response codes at the endpoint.
+// The observer receives only HTTP status (zero for a network error), never
+// URLs, headers, credentials, or payloads. It must be nonblocking and thread safe.
+func ConnectObserved(ctx context.Context, cfg Config, endpoint, token, ca string, notify func(Event), observe func(int)) (*Phone, error) {
+	return ConnectWithOptions(ctx, cfg, endpoint, token, ca, notify, ConnectOptions{Observe: observe})
+}
+
+// ConnectWithOptions connects a handset with optional HTTP status observation
+// and opt-in concurrent call capacity (MaxCalls in 1..128, defaulting to 1).
 func ConnectWithOptions(ctx context.Context, cfg Config, endpoint, token, ca string, notify func(Event), opts ConnectOptions) (*Phone, error) {
 	maxCalls := opts.MaxCalls
-	if maxCalls == 0 {
-		maxCalls = 1
+	if maxCalls <= 0 {
+		maxCalls = DefaultMaxCalls
 	}
-	if maxCalls < 1 || maxCalls > 32 {
-		return nil, errors.New("max_calls must be between 1 and 32")
+	if maxCalls > MaxCallsLimit {
+		return nil, errors.New("max_calls must be between 1 and 128")
 	}
 	public, e := cfg.Identity.Public()
 	if e != nil || public.ID() != cfg.Credential.Owner.ID() || cfg.Credential.Admitted(cfg.Roots) != nil {
@@ -150,19 +190,23 @@ func ConnectWithOptions(ctx context.Context, cfg Config, endpoint, token, ca str
 		}
 		transport.TLSClientConfig.RootCAs = roots
 	}
+	p := &Phone{Config: cfg, transport: transport, maxCalls: maxCalls, calls: map[string]*liveCall{}, notify: notify, done: make(chan struct{})}
 	tokenStore := newTokenStore(token)
-	httpClient := &http.Client{Transport: authTransport{base: transport, token: tokenStore}, CheckRedirect: func(*http.Request, []*http.Request) error { return errors.New("redirect refused") }}
-	p := &Phone{Config: cfg, maxCalls: maxCalls, calls: map[string]*liveCall{}, notify: notify, done: make(chan struct{})}
-	client := mcp.NewClient(&mcp.Implementation{Name: "comlink-handset", Version: "0.1.0"}, &mcp.ClientOptions{KeepAlive: 10 * time.Second, LoggingMessageHandler: func(ctx context.Context, r *mcp.LoggingMessageRequest) {
-		if r.Params.Logger != "comlink.events" {
-			return
-		}
-		raw, _ := json.Marshal(r.Params.Data)
-		var event Event
-		if json.Unmarshal(raw, &event) == nil {
-			p.receive(event)
-		}
-	}})
+	httpClient := &http.Client{Transport: authTransport{base: transport, token: tokenStore, observe: opts.Observe}, CheckRedirect: func(*http.Request, []*http.Request) error { return errors.New("redirect refused") }}
+	client := mcp.NewClient(&mcp.Implementation{Name: "comlink-handset", Version: "0.1.0"}, &mcp.ClientOptions{
+		KeepAlive: 10 * time.Second,
+		Logger:    slog.New(slog.NewTextHandler(io.Discard, nil)),
+		LoggingMessageHandler: func(ctx context.Context, r *mcp.LoggingMessageRequest) {
+			if r.Params.Logger != "comlink.events" {
+				return
+			}
+			raw, _ := json.Marshal(r.Params.Data)
+			var event Event
+			if json.Unmarshal(raw, &event) == nil {
+				p.receive(event)
+			}
+		},
+	})
 	p.remote, e = client.Connect(ctx, &mcp.StreamableClientTransport{Endpoint: endpoint, HTTPClient: httpClient}, nil)
 	if e != nil {
 		return nil, e
@@ -171,11 +215,19 @@ func ConnectWithOptions(ctx context.Context, cfg Config, endpoint, token, ca str
 		p.Close()
 		return nil, e
 	}
-	regArgs := map[string]any{"credential": cfg.Credential, "proof": circuit.RegistrationProof(cfg.Identity, p.remote.ID())}
+	args := map[string]any{"credential": cfg.Credential, "proof": circuit.RegistrationProof(cfg.Identity, p.remote.ID())}
 	if maxCalls > 1 {
-		regArgs["max_calls"] = maxCalls
+		args["max_calls"] = maxCalls
 	}
-	if _, e = p.rpc(ctx, "register", regArgs); e != nil {
+	if cfg.Introduction != nil {
+		signed, err := introduction.Sign(cfg.Identity, cfg.Credential.Number, p.remote.ID(), *cfg.Introduction)
+		if err != nil {
+			p.Close()
+			return nil, err
+		}
+		args["introduction"] = signed
+	}
+	if _, e = p.rpc(ctx, "register", args); e != nil {
 		p.Close()
 		return nil, e
 	}
@@ -267,8 +319,27 @@ func (p *Phone) runTokenRefresh(tokenStore *atomic.Pointer[string], expiresAt ti
 	}
 }
 
+func (p *Phone) effectiveMaxCalls() int {
+	if p.maxCalls <= 0 {
+		return 1
+	}
+	return p.maxCalls
+}
+
 // Connected reports whether the authenticated remote session remains usable.
 // Registration must establish a new session after remote loss.
+func (p *Phone) AttachAgreements(s *agreement.Session) {
+	p.mu.Lock()
+	p.agreements = s
+	p.mu.Unlock()
+}
+
+func (p *Phone) Agreements() *agreement.Session {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.agreements
+}
+
 func (p *Phone) Connected() bool {
 	select {
 	case <-p.done:
@@ -307,16 +378,12 @@ func (p *Phone) notifyDisconnected(ids []string, first bool) {
 // Retire the session instead of forgetting the only state that could close it.
 // State changes precede unlocking; callbacks run after all operation locks.
 func (p *Phone) finishOperation(failedSubmission bool) {
-	p.finishCallOperation(&p.operations, failedSubmission)
-}
-
-func (p *Phone) finishCallOperation(lock *sync.Mutex, failedSubmission bool) {
 	if !failedSubmission {
-		lock.Unlock()
+		p.operations.Unlock()
 		return
 	}
 	ids, first := p.markDisconnected()
-	lock.Unlock()
+	p.operations.Unlock()
 	if p.remote != nil {
 		// Close waits for notification handlers. Keep it off a handler's stack;
 		// authTransport bounds the remote DELETE even if the gateway stalls.
@@ -325,19 +392,28 @@ func (p *Phone) finishCallOperation(lock *sync.Mutex, failedSubmission bool) {
 	p.notifyDisconnected(ids, first)
 }
 
-func (p *Phone) effectiveMaxCalls() int {
-	if p.maxCalls <= 0 {
-		return 1
-	}
-	return p.maxCalls
-}
-
 func (p *Phone) Close() {
 	p.disconnected()
 	if p.remote != nil {
 		_ = p.remote.Close()
 	}
+	if p.transport != nil {
+		p.transport.CloseIdleConnections()
+	}
 }
+func (p *Phone) finishCallOperation(lock *sync.Mutex, failedSubmission bool) {
+	if !failedSubmission {
+		lock.Unlock()
+		return
+	}
+	ids, first := p.markDisconnected()
+	lock.Unlock()
+	if p.remote != nil {
+		go func() { _ = p.remote.Close() }()
+	}
+	p.notifyDisconnected(ids, first)
+}
+
 func (p *Phone) dropCalls() []string {
 	p.mu.Lock()
 	ids := make([]string, 0, len(p.calls))
@@ -356,6 +432,17 @@ func (p *Phone) dropCalls() []string {
 }
 
 func (p *Phone) rpc(ctx context.Context, name string, args any) (json.RawMessage, error) {
+	raw, err := p.rpcResult(ctx, name, args)
+	if err != nil {
+		return raw, err
+	}
+	if raw == nil {
+		return nil, errors.New("missing result")
+	}
+	return raw, nil
+}
+
+func (p *Phone) rpcResult(ctx context.Context, name string, args any) (json.RawMessage, error) {
 	if !p.Connected() {
 		return nil, errors.New("exchange disconnected; register a fresh session")
 	}
@@ -363,32 +450,71 @@ func (p *Phone) rpc(ctx context.Context, name string, args any) (json.RawMessage
 	if e != nil {
 		return nil, e
 	}
+	raw := toolPayload(r)
 	if r.IsError {
 		for _, content := range r.Content {
-			if t, ok := content.(*mcp.TextContent); ok {
-				return nil, errors.New(t.Text)
+			if t, ok := content.(*mcp.TextContent); ok && t.Text != "" {
+				return raw, errors.New(t.Text)
 			}
 		}
-		return nil, errors.New("exchange rejected operation")
+		return raw, errors.New("exchange rejected operation")
+	}
+	if len(raw) == 0 {
+		return nil, errors.New("missing result")
+	}
+	return raw, nil
+}
+
+func toolPayload(r *mcp.CallToolResult) json.RawMessage {
+	if r == nil {
+		return nil
 	}
 	if r.StructuredContent != nil {
-		return json.Marshal(r.StructuredContent)
-	}
-	for _, content := range r.Content {
-		if t, ok := content.(*mcp.TextContent); ok {
-			return []byte(t.Text), nil
+		raw, err := json.Marshal(r.StructuredContent)
+		if err == nil {
+			return raw
 		}
 	}
-	return nil, errors.New("missing result")
+	for _, content := range r.Content {
+		if t, ok := content.(*mcp.TextContent); ok && json.Valid([]byte(t.Text)) {
+			return []byte(t.Text)
+		}
+	}
+	return nil
 }
+
+func (p *Phone) rpcPacket(ctx context.Context, name string, packet circuit.Packet) (delivery.Envelope, error) {
+	expect := delivery.Bind(packet.Call, packet.Seq)
+	var status atomic.Int32
+	callCtx := context.WithValue(ctx, packetStatusKey{}, &status)
+	raw, err := p.rpcResult(callCtx, name, map[string]any{"packet": packet})
+	env := delivery.Classify(raw, err, expect, int(status.Load()))
+	if env.Outcome == delivery.SwitchAccepted {
+		return env, nil
+	}
+	if err == nil {
+		err = errors.New(env.Reason)
+	}
+	return env, delivery.Wrap(env, err)
+}
+func (p *Phone) UpdateIntroduction(ctx context.Context, profile introduction.Profile) error {
+	signed, err := introduction.Sign(p.Config.Identity, p.Config.Credential.Number, p.remote.ID(), profile)
+	if err != nil {
+		return err
+	}
+	_, err = p.rpc(ctx, "update_profile", map[string]any{"introduction": signed})
+	return err
+}
+
 func (p *Phone) Whois(ctx context.Context, number string) (map[string]any, error) {
 	raw, e := p.rpc(ctx, "whois", map[string]string{"number": number})
 	if e != nil {
 		return nil, e
 	}
 	var result struct {
-		Online     bool               `json:"online"`
-		Credential circuit.Credential `json:"credential"`
+		Online       bool                 `json:"online"`
+		Introduction *introduction.Signed `json:"introduction,omitempty"`
+		Credential   circuit.Credential   `json:"credential"`
 	}
 	if json.Unmarshal(raw, &result) != nil {
 		return nil, circuit.ErrInvalid
@@ -396,49 +522,72 @@ func (p *Phone) Whois(ctx context.Context, number string) (map[string]any, error
 	if result.Online && (result.Credential.Number != number || result.Credential.Admitted(p.Config.Roots) != nil) {
 		return nil, circuit.ErrInvalid
 	}
-	return map[string]any{"online": result.Online, "credential": result.Credential}, nil
+	out := map[string]any{"online": result.Online, "credential": result.Credential}
+	if result.Online && result.Introduction != nil {
+		if !result.Introduction.Verify(result.Credential) {
+			return nil, circuit.ErrInvalid
+		}
+		out["introduction"] = result.Introduction.Profile
+		out["introduction_self_described"] = true
+	}
+	return out, nil
 }
 func (p *Phone) Dial(ctx context.Context, to string) (string, error) {
+	env, err := p.DialSubmission(ctx, to)
+	return env.Call, err
+}
+
+func (p *Phone) DialSubmission(ctx context.Context, to string) (delivery.Envelope, error) {
 	p.dialMu.Lock()
 	failedSubmission := false
 	defer func() { p.finishCallOperation(&p.dialMu, failedSubmission) }()
 	found, e := p.Whois(ctx, to)
 	if e != nil {
-		return "", e
+		return delivery.Local(delivery.NotSubmitted, "", 0, e), delivery.Wrap(delivery.Local(delivery.NotSubmitted, "", 0, e), e)
 	}
 	if found["online"] != true {
-		return "", errors.New("offline: no voicemail")
+		e = errors.New("offline: no voicemail")
+		return delivery.Local(delivery.NotSubmitted, "", 0, e), delivery.Wrap(delivery.Local(delivery.NotSubmitted, "", 0, e), e)
 	}
 	peer := found["credential"].(circuit.Credential)
 	private, e := circuit.Ephemeral()
 	if e != nil {
-		return "", e
+		return delivery.Local(delivery.NotSubmitted, "", 0, e), delivery.Wrap(delivery.Local(delivery.NotSubmitted, "", 0, e), e)
 	}
 	packet := circuit.Packet{Kind: "comlink.circuit", Call: circuit.RandomID(), Epoch: circuit.SessionEpoch(p.remote.ID()), From: p.Config.Credential.Number, To: to, Type: "dial", Seq: 1, Key: private.PublicKey().Bytes()}
 	packet.Sign(p.Config.Identity)
 	state, e := circuit.Open(p.Config.Credential, peer, packet)
 	if e != nil {
-		return "", e
+		return delivery.Local(delivery.NotSubmitted, packet.Call, packet.Seq, e), delivery.Wrap(delivery.Local(delivery.NotSubmitted, packet.Call, packet.Seq, e), e)
 	}
 	p.mu.Lock()
 	if len(p.calls) >= p.effectiveMaxCalls() {
 		p.mu.Unlock()
-		return "", errors.New("busy")
+		e = errors.New("busy")
+		return delivery.Local(delivery.NotSubmitted, packet.Call, packet.Seq, e), delivery.Wrap(delivery.Local(delivery.NotSubmitted, packet.Call, packet.Seq, e), e)
 	}
 	p.calls[packet.Call] = &liveCall{State: state, Private: private}
 	p.mu.Unlock()
-	if _, e = p.rpc(ctx, "dial", map[string]any{"packet": packet}); e != nil {
+	env, e := p.rpcPacket(ctx, "dial", packet)
+	if e != nil {
 		failedSubmission = true
-		return "", e
+		return env, e
 	}
-	return packet.Call, nil
+	return env, nil
 }
+
 func (p *Phone) Act(ctx context.Context, id, action, text string) error {
+	_, err := p.ActSubmission(ctx, id, action, text)
+	return err
+}
+
+func (p *Phone) ActSubmission(ctx context.Context, id, action, text string) (delivery.Envelope, error) {
 	p.mu.Lock()
 	c := p.calls[id]
 	p.mu.Unlock()
 	if c == nil {
-		return errors.New("closed or unknown circuit")
+		e := errors.New("closed or unknown circuit")
+		return delivery.Local(delivery.NotSubmitted, id, 0, e), delivery.Wrap(delivery.Local(delivery.NotSubmitted, id, 0, e), e)
 	}
 	c.opMu.Lock()
 	failedSubmission := false
@@ -447,7 +596,8 @@ func (p *Phone) Act(ctx context.Context, id, action, text string) error {
 	c = p.calls[id]
 	if c == nil {
 		p.mu.Unlock()
-		return errors.New("closed or unknown circuit")
+		e := errors.New("closed or unknown circuit")
+		return delivery.Local(delivery.NotSubmitted, id, 0, e), delivery.Wrap(delivery.Local(delivery.NotSubmitted, id, 0, e), e)
 	}
 	other := c.State.Callee
 	if other.Number == p.Config.Credential.Number {
@@ -465,7 +615,8 @@ func (p *Phone) Act(ctx context.Context, id, action, text string) error {
 	case "say", "agree":
 		if c.State.Phase != "accepted" {
 			p.mu.Unlock()
-			return errors.New("recipient has not answered")
+			e = errors.New("recipient has not answered")
+			return delivery.Local(delivery.NotSubmitted, id, packet.Seq, e), delivery.Wrap(delivery.Local(delivery.NotSubmitted, id, packet.Seq, e), e)
 		}
 		e = circuit.Seal(c.Key, []byte(text), &packet, p.Config.Identity)
 	case "reject", "hangup":
@@ -492,16 +643,111 @@ func (p *Phone) Act(ctx context.Context, id, action, text string) error {
 	}
 	p.mu.Unlock()
 	if e != nil {
-		return e
+		return delivery.Local(delivery.NotSubmitted, id, packet.Seq, e), delivery.Wrap(delivery.Local(delivery.NotSubmitted, id, packet.Seq, e), e)
 	}
-	_, e = p.rpc(ctx, action, map[string]any{"packet": packet})
+	env, e := p.rpcPacket(ctx, action, packet)
 	if e != nil {
 		failedSubmission = true
-	} else if action == "hangup" || action == "reject" {
+		return env, e
+	}
+	if action == "hangup" || action == "reject" {
 		p.forget(id)
 	}
-	return e
+	return env, nil
 }
+func (p *Phone) acceptedPeer(call string) (nex.Public, string, error) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	c := p.calls[call]
+	if c == nil || c.State.Phase != "accepted" || len(c.Key) == 0 {
+		return nex.Public{}, "", errors.New("answered call required")
+	}
+	if c.State.Caller.Number == p.Config.Credential.Number {
+		return c.State.Callee.Owner, c.State.Callee.Number, nil
+	}
+	if c.State.Callee.Number == p.Config.Credential.Number {
+		return c.State.Caller.Owner, c.State.Caller.Number, nil
+	}
+	return nex.Public{}, "", errors.New("answered call required")
+}
+
+func (p *Phone) submit(ctx context.Context, call, action, text string) (delivery.Envelope, error) {
+	if p.packetSubmit != nil {
+		return p.packetSubmit(ctx, call, action, text)
+	}
+	return p.ActSubmission(ctx, call, action, text)
+}
+
+// SendAgreementBytes sends a signed agreement envelope over an answered call,
+// transparently splitting envelopes > 60 KiB (up to 2 MiB) into content-addressed
+// comlink-agree-chunk-v1 frames while keeping <= 60 KiB envelopes single-packet.
+func (p *Phone) SendAgreementBytes(ctx context.Context, call string, raw []byte) (delivery.Envelope, error) {
+	frames, err := agreement.SplitForWire(raw)
+	if err != nil {
+		env := delivery.Local(delivery.NotSubmitted, call, 0, err)
+		return env, delivery.Wrap(env, err)
+	}
+	var last delivery.Envelope
+	for _, frame := range frames {
+		env, sendErr := p.submit(ctx, call, "agree", string(frame))
+		last = env
+		if sendErr != nil {
+			return env, sendErr
+		}
+	}
+	return last, nil
+}
+
+// BroadcastAgreements sends per-call agreement envelopes across multiple
+// answered calls in parallel using a bounded worker pool. Each call keeps its
+// own independent E2EE circuit key and per-call sequencing lock.
+func (p *Phone) BroadcastAgreements(ctx context.Context, targets map[string][][]byte, maxConcurrency int) map[string]BroadcastResult {
+	results := make(map[string]BroadcastResult, len(targets))
+	if len(targets) == 0 {
+		return results
+	}
+	if maxConcurrency <= 0 {
+		maxConcurrency = 8
+	}
+	if maxConcurrency > MaxCallsLimit {
+		maxConcurrency = MaxCallsLimit
+	}
+	sem := make(chan struct{}, maxConcurrency)
+	var mu sync.Mutex
+	var wg sync.WaitGroup
+	for callID, envs := range targets {
+		wg.Add(1)
+		go func(cid string, list [][]byte) {
+			defer wg.Done()
+			select {
+			case sem <- struct{}{}:
+				defer func() { <-sem }()
+			case <-ctx.Done():
+				mu.Lock()
+				results[cid] = BroadcastResult{Call: cid, Error: ctx.Err().Error()}
+				mu.Unlock()
+				return
+			}
+			res := BroadcastResult{Call: cid}
+			for _, raw := range list {
+				env, err := p.SendAgreementBytes(ctx, cid, raw)
+				envCopy := env
+				res.Delivery = &envCopy
+				if err != nil {
+					res.Error = err.Error()
+					break
+				}
+				res.EnvelopesSent++
+			}
+			mu.Lock()
+			results[cid] = res
+			mu.Unlock()
+		}(callID, envs)
+	}
+	wg.Wait()
+	return results
+}
+
 func (p *Phone) forget(id string) {
 	p.mu.Lock()
 	if c := p.calls[id]; c != nil {
@@ -590,7 +836,7 @@ func (p *Phone) receive(event Event) {
 					if e != nil {
 						break
 					}
-					if packet.Type == "agree" || agreement.IsEnvelope(text) || agreement.IsChunk(text) {
+					if packet.Type == "agree" || agreement.IsEnvelope(text) {
 						event.Text = ""
 						if packet.Type == "agree" && agreement.IsChunk(text) {
 							if c.chunks == nil {
@@ -599,12 +845,12 @@ func (p *Phone) receive(event Event) {
 							reassembled, done, cerr := c.chunks.Feed(text)
 							if cerr == nil && done && agreement.IsEnvelope(reassembled) {
 								agreementPlain = reassembled
-								agreementSender = circuitPublicToNex(owner)
+								agreementSender = owner
 								agreements = p.agreements
 							}
 						} else if agreement.IsEnvelope(text) {
 							agreementPlain = append([]byte(nil), text...)
-							agreementSender = circuitPublicToNex(owner)
+							agreementSender = owner
 							agreements = p.agreements
 						}
 						clear(text)
@@ -641,8 +887,11 @@ func (p *Phone) receive(event Event) {
 	if e == nil && agreementPlain != nil {
 		if agreements == nil {
 			skipNotify = true
-		} else if _, _, incErr := agreements.IncomingWithAck(agreementPlain, agreementSender); incErr != nil {
+		} else if _, isAck, incErr := agreements.IncomingWithAck(agreementPlain, agreementSender); incErr != nil {
 			skipNotify = true
+		} else if isAck {
+			event.Type = "agreement"
+			event.Text = ""
 		} else {
 			event.Type = "agreement"
 			event.Text = ""
@@ -661,117 +910,5 @@ func (p *Phone) receive(event Event) {
 		event.State = nil
 		event.Packet.Body = nil
 		p.notify(event)
-	}
-}
-
-func (p *Phone) AttachAgreements(s *agreement.Session) {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	p.agreements = s
-}
-
-func (p *Phone) Agreements() *agreement.Session {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	return p.agreements
-}
-
-func (p *Phone) acceptedPeer(call string) (nex.Public, string, error) {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	c := p.calls[call]
-	if c == nil || c.State.Phase != "accepted" || len(c.Key) == 0 {
-		return nex.Public{}, "", errors.New("answered call required")
-	}
-	if c.State.Caller.Number == p.Config.Credential.Number {
-		return circuitPublicToNex(c.State.Callee.Owner), c.State.Callee.Number, nil
-	}
-	if c.State.Callee.Number == p.Config.Credential.Number {
-		return circuitPublicToNex(c.State.Caller.Owner), c.State.Caller.Number, nil
-	}
-	return nex.Public{}, "", errors.New("answered call required")
-}
-
-func (p *Phone) submit(ctx context.Context, call, action, text string) error {
-	if p.packetSubmit != nil {
-		return p.packetSubmit(ctx, call, action, text)
-	}
-	return p.Act(ctx, call, action, text)
-}
-
-// SendAgreementBytes sends a signed agreement envelope over an answered call,
-// transparently splitting envelopes > 60 KiB (up to 2 MiB) into content-addressed
-// comlink-agree-chunk-v1 frames while keeping <= 60 KiB envelopes single-packet.
-func (p *Phone) SendAgreementBytes(ctx context.Context, call string, raw []byte) error {
-	frames, err := agreement.SplitForWire(raw)
-	if err != nil {
-		return err
-	}
-	for _, frame := range frames {
-		if sendErr := p.submit(ctx, call, "agree", string(frame)); sendErr != nil {
-			return sendErr
-		}
-	}
-	return nil
-}
-
-// BroadcastAgreements sends per-call agreement envelopes across multiple
-// answered calls in parallel using a bounded worker pool.
-func (p *Phone) BroadcastAgreements(ctx context.Context, targets map[string][][]byte, maxConcurrency int) map[string]BroadcastResult {
-	results := make(map[string]BroadcastResult, len(targets))
-	if len(targets) == 0 {
-		return results
-	}
-	if maxConcurrency <= 0 {
-		maxConcurrency = 8
-	}
-	if maxConcurrency > 32 {
-		maxConcurrency = 32
-	}
-	sem := make(chan struct{}, maxConcurrency)
-	var mu sync.Mutex
-	var wg sync.WaitGroup
-	for callID, envs := range targets {
-		wg.Add(1)
-		go func(cid string, list [][]byte) {
-			defer wg.Done()
-			select {
-			case sem <- struct{}{}:
-				defer func() { <-sem }()
-			case <-ctx.Done():
-				mu.Lock()
-				results[cid] = BroadcastResult{Call: cid, Error: ctx.Err().Error()}
-				mu.Unlock()
-				return
-			}
-			res := BroadcastResult{Call: cid}
-			for _, raw := range list {
-				if err := p.SendAgreementBytes(ctx, cid, raw); err != nil {
-					res.Error = err.Error()
-					break
-				}
-				res.EnvelopesSent++
-				res.Sent = true
-			}
-			mu.Lock()
-			results[cid] = res
-			mu.Unlock()
-		}(callID, envs)
-	}
-	wg.Wait()
-	return results
-}
-
-func circuitPublicToNex(p circuit.Public) nex.Public {
-	return nex.Public{
-		Signing:    bytes.Clone(p.Signing),
-		Encryption: bytes.Clone(p.Encryption),
-	}
-}
-
-func circuitIdentityToNex(id circuit.Identity) nex.Identity {
-	return nex.Identity{
-		Signing:    bytes.Clone(id.Signing),
-		Encryption: bytes.Clone(id.Encryption),
 	}
 }

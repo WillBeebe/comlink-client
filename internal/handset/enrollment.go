@@ -19,8 +19,8 @@ import (
 	"time"
 
 	"comlink/internal/admission"
-	"github.com/modelcontextprotocol/go-sdk/mcp"
 	"github.com/WillBeebe/nexum/v2/circuit"
+	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
 // PublicProfile creates endpoint keys before the first network operation. A
@@ -121,7 +121,7 @@ func canonicalPolicy(p admission.CallPolicy) admission.CallPolicy {
 
 // EnrollmentOperation returns a short-lived token only to the calling endpoint
 // process. It does not write tokens or issuer keys to the profile or stdout.
-func EnrollmentOperation(ctx context.Context, cfg Config, endpoint, ca, purpose, subscriber string, policy *admission.CallPolicy) (admission.Enrollment, error) {
+func EnrollmentOperation(ctx context.Context, cfg Config, endpoint, ca, purpose, subscriber string, policy *admission.CallPolicy, expectedNumber ...string) (admission.Enrollment, error) {
 	u, err := url.Parse(endpoint)
 	if err != nil || u.Host == "" || u.User != nil || u.RawQuery != "" || u.Fragment != "" || u.Path != "/mcp" || (u.Scheme != "https" && (u.Scheme != "http" || !net.ParseIP(u.Hostname()).IsLoopback())) {
 		return admission.Enrollment{}, errors.New("HTTPS /mcp resource required")
@@ -181,6 +181,9 @@ func EnrollmentOperation(ctx context.Context, cfg Config, endpoint, ca, purpose,
 	if cfg.Credential.Number != "" && purpose != "suspend" && !equal(challenge.Credential, cfg.Credential) {
 		return admission.Enrollment{}, admission.ErrDenied
 	}
+	if len(expectedNumber) > 0 && challenge.Credential.Number != expectedNumber[0] {
+		return admission.Enrollment{}, errors.New("authority did not assign the expected reserved number")
+	}
 	proof, err := admission.Approve(cfg.Identity, challenge, endpoint, cfg.Roots, time.Now())
 	if err != nil {
 		return admission.Enrollment{}, err
@@ -232,10 +235,17 @@ func Refresh(ctx context.Context, cfg Config, endpoint, ca string) (string, time
 }
 
 func Enroll(ctx context.Context, path, roots, endpoint, ca string) (Config, string, error) {
-	cfg, tok, _, err := enrollWithExpiry(ctx, path, roots, endpoint, ca)
+	cfg, tok, _, err := enrollWithExpiry(ctx, path, roots, endpoint, ca, nil)
 	return cfg, tok, err
 }
-func enrollWithExpiry(ctx context.Context, path, roots, endpoint, ca string) (Config, string, time.Time, error) {
+func EnrollExpected(ctx context.Context, path, roots, endpoint, ca, number string) (Config, string, error) {
+	if !admission.IsReserved(number) {
+		return Config{}, "", errors.New("protected number required")
+	}
+	cfg, tok, _, err := enrollWithExpiry(ctx, path, roots, endpoint, ca, []string{number})
+	return cfg, tok, err
+}
+func enrollWithExpiry(ctx context.Context, path, roots, endpoint, ca string, expected []string) (Config, string, time.Time, error) {
 	cfg, err := PublicProfile(path, roots, endpoint)
 	if err != nil {
 		return cfg, "", time.Time{}, err
@@ -244,7 +254,7 @@ func enrollWithExpiry(ctx context.Context, path, roots, endpoint, ca string) (Co
 	if cfg.SubscriberID == "" {
 		purpose = "enroll"
 	}
-	out, err := EnrollmentOperation(ctx, cfg, endpoint, ca, purpose, cfg.SubscriberID, nil)
+	out, err := EnrollmentOperation(ctx, cfg, endpoint, ca, purpose, cfg.SubscriberID, nil, expected...)
 	if err != nil {
 		return cfg, "", time.Time{}, err
 	}
@@ -256,7 +266,7 @@ func enrollWithExpiry(ctx context.Context, path, roots, endpoint, ca string) (Co
 	return cfg, out.AccessToken, out.ExpiresAt, nil
 }
 func ServePublic(ctx context.Context, path, roots, endpoint, ca string) error {
-	return ServePublicWithMaxCalls(ctx, path, roots, endpoint, ca, 1)
+	return ServePublicWithMaxCalls(ctx, path, roots, endpoint, ca, DefaultMaxCalls)
 }
 func ServePublicWithMaxCalls(ctx context.Context, path, roots, endpoint, ca string, maxCalls int) error {
 	var release func()
@@ -273,7 +283,7 @@ func ServePublicWithMaxCalls(ctx context.Context, path, roots, endpoint, ca stri
 				return Config{}, "", time.Time{}, err
 			}
 		}
-		return enrollWithExpiry(ctx, path, roots, endpoint, ca)
+		return enrollWithExpiry(ctx, path, roots, endpoint, ca, nil)
 	}, func(ctx context.Context, cfg Config) (string, time.Time, error) {
 		return Refresh(ctx, cfg, endpoint, ca)
 	}, endpoint, ca, &mcp.IOTransport{Reader: os.Stdin, Writer: os.Stdout}, nil, maxCalls, path)

@@ -6,6 +6,7 @@ import (
 	"errors"
 
 	"comlink/internal/agreement"
+	"comlink/internal/delivery"
 
 	"github.com/WillBeebe/nexum/v2/adapter"
 	"github.com/WillBeebe/nexum/v2/nex"
@@ -68,7 +69,7 @@ var agreementOpenSchema = json.RawMessage(`{
 
 type agreementToolResult struct {
 	Agreement         adapter.AuthenticatedResponse        `json:"agreement"`
-	Sent              bool                                 `json:"sent,omitempty"`
+	Delivery          *delivery.Envelope                   `json:"delivery,omitempty"`
 	Phase             string                               `json:"phase,omitempty"`
 	WorkSucceeded     bool                                 `json:"work_succeeded"`
 	PeerEnvelopesSent int                                  `json:"peer_envelopes_sent,omitempty"`
@@ -76,7 +77,7 @@ type agreementToolResult struct {
 }
 
 func addAgreementTools(server *mcp.Server, get func() (*Phone, error)) {
-	mcp.AddTool(server, &mcp.Tool{Name: "agreement_open", InputSchema: agreementOpenSchema, Description: "Create a two-party, three-party, or multi-witness (up to 8 witnesses) Protocol agreement with the peer on an answered call and send the spec on an agree packet. Work and evidence, not communication consent. Same nonce retries the identical spec; altered terms on the same nonce fail closed. Optional terms bind ProtocolVersionV2, task_id, generation, dissent_policy (record|block|block_fast), content-addressed specification/acceptance hashes, deadlines, and artifact slots."}, func(ctx context.Context, _ *mcp.CallToolRequest, in struct {
+	mcp.AddTool(server, &mcp.Tool{Name: "agreement_open", InputSchema: agreementOpenSchema, Description: "Create a two-party, three-party, or multi-witness (up to 8 witnesses) Protocol agreement with the peer on an answered call and send the spec. Work and evidence, not communication consent. Same nonce retries the identical spec; altered terms on the same nonce fail closed. Optional terms bind ProtocolVersionV2, task_id, generation, dissent_policy (record|block|block_fast), content-addressed specification/acceptance hashes, deadlines, and artifact slots."}, func(ctx context.Context, _ *mcp.CallToolRequest, in struct {
 		Call      string           `json:"call"`
 		Purpose   string           `json:"purpose"`
 		Outcome   string           `json:"outcome"`
@@ -87,11 +88,11 @@ func addAgreementTools(server *mcp.Server, get func() (*Phone, error)) {
 		Terms     *agreement.Terms `json:"terms,omitempty"`
 	}) (*mcp.CallToolResult, any, error) {
 		if in.Witness != nil && len(in.Witnesses) > 0 {
-			return agreementFailed(errors.New("specify witness or witnesses, not both"))
+			return agreementFailed(in.Call, errors.New("specify witness or witnesses, not both"))
 		}
 		p, sess, peer, _, err := agreementCall(get, in.Call)
 		if err != nil {
-			return agreementFailed(err)
+			return agreementFailed(in.Call, err)
 		}
 		witnesses := in.Witnesses
 		if in.Witness != nil {
@@ -99,17 +100,17 @@ func addAgreementTools(server *mcp.Server, get func() (*Phone, error)) {
 		}
 		resp, raw, err := sess.OpenMultiWitnessTerms(peer, witnesses, in.Purpose, in.Outcome, in.Scope, in.Nonce, in.Terms)
 		if err != nil {
-			return agreementFailed(err)
+			return agreementFailed(in.Call, err)
 		}
-		sent, err := sendAgreement(ctx, p, in.Call, raw)
-		out := agreementToolResult{Agreement: resp, Sent: sent, Phase: resp.Phase}
+		env, err := sendAgreement(ctx, p, in.Call, raw)
+		out := agreementToolResult{Agreement: resp, Delivery: &env, Phase: resp.Phase}
 		fillAgreementView(sess, resp.AgreementID, &out)
 		if err != nil {
 			return agreementErrorResult(out, err)
 		}
 		return agreementResult(out)
 	})
-	mcp.AddTool(server, &mcp.Tool{Name: "agreement_apply", Description: "Prepare a protocol command once, persist the exact signed bytes, apply them locally, then send those same bytes on an agree packet. Actions: admit, commit, report, failure, review, resolve, return, incomplete, ack. After an uncertain send, use agreement_reconcile; never replay say and never mint a new request ID for the same command."}, func(ctx context.Context, _ *mcp.CallToolRequest, in struct {
+	mcp.AddTool(server, &mcp.Tool{Name: "agreement_apply", Description: "Prepare a protocol command once, persist the exact signed bytes, apply them locally, then send those same bytes. Actions: admit, commit, report, failure, review, resolve, return, incomplete, ack. switch_accepted is not a Protocol commit or peer convergence. After unknown, use agreement_reconcile; never replay say and never mint a new request ID for the same command."}, func(ctx context.Context, _ *mcp.CallToolRequest, in struct {
 		Call        string                    `json:"call"`
 		ProtocolID  string                    `json:"protocol_id"`
 		Request     string                    `json:"request"`
@@ -131,7 +132,7 @@ func addAgreementTools(server *mcp.Server, get func() (*Phone, error)) {
 	}) (*mcp.CallToolResult, any, error) {
 		p, sess, _, dest, err := agreementCall(get, in.Call)
 		if err != nil {
-			return agreementFailed(err)
+			return agreementFailed(in.Call, err)
 		}
 		resp, raw, send, err := sess.Apply(agreement.ApplyInput{
 			ProtocolID: in.ProtocolID, Request: in.Request, Action: in.Action, Destination: dest,
@@ -148,8 +149,8 @@ func addAgreementTools(server *mcp.Server, get func() (*Phone, error)) {
 		if !send {
 			return agreementResult(out)
 		}
-		sent, err := sendAgreement(ctx, p, in.Call, raw)
-		out.Sent = sent
+		env, err := sendAgreement(ctx, p, in.Call, raw)
+		out.Delivery = &env
 		if err != nil {
 			return agreementErrorResult(out, err)
 		}
@@ -170,18 +171,18 @@ func addAgreementTools(server *mcp.Server, get func() (*Phone, error)) {
 		conv, _ := sess.PeerConvergence(in.ProtocolID)
 		return nil, map[string]any{"view": view, "work_succeeded": work, "peer_convergence": conv}, nil
 	})
-	mcp.AddTool(server, &mcp.Tool{Name: "agreement_reconcile", Description: "Resend the original signed Nexum bytes on an agree packet after an uncertain send, crash, or for a third-party witness joining an agreement. Does not call Prepare and does not replay say. Peer delivery requires an answered call. Omit request to reconcile both due unresolved commands and un-converged remote peer envelopes."}, func(ctx context.Context, _ *mcp.CallToolRequest, in struct {
+	mcp.AddTool(server, &mcp.Tool{Name: "agreement_reconcile", Description: "Resend the original signed Nexum bytes after unknown, crash, or for a third-party witness joining an agreement. Does not call Prepare and does not replay say. Peer delivery requires an answered call. Omit request to reconcile both due unresolved commands and un-converged remote peer envelopes."}, func(ctx context.Context, _ *mcp.CallToolRequest, in struct {
 		Call    string `json:"call,omitempty"`
 		Request string `json:"request,omitempty"`
 	}) (*mcp.CallToolResult, any, error) {
 		p, sess, err := agreementSession(get)
 		if err != nil {
-			return agreementFailed(err)
+			return agreementFailed(in.Call, err)
 		}
 		if in.Request == "" {
 			due, err := sess.Due()
 			if err != nil {
-				return agreementFailed(err)
+				return agreementFailed(in.Call, err)
 			}
 			var sent []agreementToolResult
 			for _, item := range due {
@@ -196,8 +197,8 @@ func addAgreementTools(server *mcp.Server, get func() (*Phone, error)) {
 					continue
 				}
 				if in.Call != "" && len(raw) > 0 {
-					ok, sendErr := sendAgreement(ctx, p, in.Call, raw)
-					one.Sent = ok
+					env, sendErr := sendAgreement(ctx, p, in.Call, raw)
+					one.Delivery = &env
 					if sendErr != nil {
 						if one.Agreement.Error == "" {
 							one.Agreement.Error = sendErr.Error()
@@ -213,15 +214,16 @@ func addAgreementTools(server *mcp.Server, get func() (*Phone, error)) {
 			if in.Call != "" {
 				peer, _, perr := p.acceptedPeer(in.Call)
 				if perr != nil {
-					return agreementFailed(perr)
+					return agreementFailed(in.Call, perr)
 				}
 				pendingEnvs, perr := sess.PendingPeerEnvelopes(peer.ID(), "")
 				if perr != nil {
-					return agreementFailed(perr)
+					return agreementFailed(in.Call, perr)
 				}
 				for _, raw := range pendingEnvs {
-					if _, sendErr := sendAgreement(ctx, p, in.Call, raw); sendErr != nil {
-						return &mcp.CallToolResult{IsError: true}, map[string]any{"reconciled": sent, "peer_envelopes_sent": peerSynced, "error": sendErr.Error()}, nil
+					env, sendErr := sendAgreement(ctx, p, in.Call, raw)
+					if sendErr != nil {
+						return &mcp.CallToolResult{IsError: true}, map[string]any{"reconciled": sent, "peer_envelopes_sent": peerSynced, "delivery": env, "error": sendErr.Error()}, nil
 					}
 					peerSynced++
 				}
@@ -235,12 +237,16 @@ func addAgreementTools(server *mcp.Server, get func() (*Phone, error)) {
 			if in.Call != "" && errors.Is(err, adapter.ErrNotFound) {
 				if peer, _, perr := p.acceptedPeer(in.Call); perr == nil {
 					if pendingEnvs, perr := sess.PendingPeerEnvelopes(peer.ID(), in.Request); perr == nil && len(pendingEnvs) > 0 {
+						var lastEnv delivery.Envelope
 						for _, envBytes := range pendingEnvs {
-							if _, sendErr := sendAgreement(ctx, p, in.Call, envBytes); sendErr != nil {
+							var sendErr error
+							lastEnv, sendErr = sendAgreement(ctx, p, in.Call, envBytes)
+							if sendErr != nil {
+								out.Delivery = &lastEnv
 								return agreementErrorResult(out, sendErr)
 							}
 						}
-						out.Sent = true
+						out.Delivery = &lastEnv
 						out.PeerEnvelopesSent = len(pendingEnvs)
 						return nil, out, nil
 					}
@@ -248,25 +254,29 @@ func addAgreementTools(server *mcp.Server, get func() (*Phone, error)) {
 			}
 			return agreementErrorResult(out, err)
 		}
-		if in.Call == "" {
+		if in.Call == "" || len(raw) == 0 {
 			return agreementResult(out)
 		}
 		peer, _, perr := p.acceptedPeer(in.Call)
 		if perr != nil {
-			return agreementFailed(perr)
+			return agreementFailed(in.Call, perr)
 		}
 		pendingEnvs, _ := sess.PendingPeerEnvelopes(peer.ID(), in.Request)
 		if len(pendingEnvs) > 0 {
+			var lastEnv delivery.Envelope
 			for _, envBytes := range pendingEnvs {
-				if _, sendErr := sendAgreement(ctx, p, in.Call, envBytes); sendErr != nil {
+				var sendErr error
+				lastEnv, sendErr = sendAgreement(ctx, p, in.Call, envBytes)
+				if sendErr != nil {
+					out.Delivery = &lastEnv
 					return agreementErrorResult(out, sendErr)
 				}
 			}
-			out.Sent = true
+			out.Delivery = &lastEnv
 			out.PeerEnvelopesSent = len(pendingEnvs)
 		} else {
-			sent, sendErr := sendAgreement(ctx, p, in.Call, raw)
-			out.Sent = sent
+			env, sendErr := sendAgreement(ctx, p, in.Call, raw)
+			out.Delivery = &env
 			if sendErr != nil {
 				return agreementErrorResult(out, sendErr)
 			}
@@ -325,15 +335,15 @@ func addAgreementTools(server *mcp.Server, get func() (*Phone, error)) {
 	}) (*mcp.CallToolResult, any, error) {
 		p, sess, _, _, err := agreementCall(get, in.Call)
 		if err != nil {
-			return agreementFailed(err)
+			return agreementFailed(in.Call, err)
 		}
 		view, raw, err := sess.OpenAccord(in.Spec)
 		if err != nil {
-			return agreementFailed(err)
+			return agreementFailed(in.Call, err)
 		}
-		sent, err := sendAgreement(ctx, p, in.Call, raw)
+		env, err := sendAgreement(ctx, p, in.Call, raw)
 		_, conv, _ := sess.ViewAccord(view.ID)
-		res := map[string]any{"view": view, "sent": sent, "peer_convergence": conv}
+		res := map[string]any{"view": view, "delivery": env, "peer_convergence": conv}
 		if err != nil {
 			res["error"] = err.Error()
 			return &mcp.CallToolResult{IsError: true}, res, nil
@@ -349,15 +359,15 @@ func addAgreementTools(server *mcp.Server, get func() (*Phone, error)) {
 	}) (*mcp.CallToolResult, any, error) {
 		p, sess, _, _, err := agreementCall(get, in.Call)
 		if err != nil {
-			return agreementFailed(err)
+			return agreementFailed(in.Call, err)
 		}
 		view, raw, err := sess.ApplyAccord(in.AccordID, in.Command, in.Signature, in.Height)
 		if err != nil {
-			return agreementFailed(err)
+			return agreementFailed(in.Call, err)
 		}
-		sent, err := sendAgreement(ctx, p, in.Call, raw)
+		env, err := sendAgreement(ctx, p, in.Call, raw)
 		_, conv, _ := sess.ViewAccord(in.AccordID)
-		res := map[string]any{"view": view, "sent": sent, "peer_convergence": conv}
+		res := map[string]any{"view": view, "delivery": env, "peer_convergence": conv}
 		if err != nil {
 			res["error"] = err.Error()
 			return &mcp.CallToolResult{IsError: true}, res, nil
@@ -385,14 +395,14 @@ func addAgreementTools(server *mcp.Server, get func() (*Phone, error)) {
 	}) (*mcp.CallToolResult, any, error) {
 		p, sess, _, _, err := agreementCall(get, in.Call)
 		if err != nil {
-			return agreementFailed(err)
+			return agreementFailed(in.Call, err)
 		}
 		resObj, raw, err := sess.PrepareHandoff(in.Handoff, in.ExpectedTaskID, in.ExpectedResultHash)
 		if err != nil {
-			return agreementFailed(err)
+			return agreementFailed(in.Call, err)
 		}
-		sent, err := sendAgreement(ctx, p, in.Call, raw)
-		out := map[string]any{"result": resObj, "sent": sent}
+		env, err := sendAgreement(ctx, p, in.Call, raw)
+		out := map[string]any{"result": resObj, "delivery": env}
 		if err != nil {
 			out["error"] = err.Error()
 			return &mcp.CallToolResult{IsError: true}, out, nil
@@ -438,19 +448,17 @@ func agreementCall(get func() (*Phone, error), call string) (*Phone, *agreement.
 	return p, sess, peer, dest, nil
 }
 
-func sendAgreement(ctx context.Context, p *Phone, call string, raw []byte) (bool, error) {
-	if err := p.SendAgreementBytes(ctx, call, raw); err != nil {
-		return false, err
-	}
-	return true, nil
+func sendAgreement(ctx context.Context, p *Phone, call string, raw []byte) (delivery.Envelope, error) {
+	return p.SendAgreementBytes(ctx, call, raw)
 }
 
-func agreementFailed(err error) (*mcp.CallToolResult, any, error) {
-	return &mcp.CallToolResult{IsError: true, Content: []mcp.Content{&mcp.TextContent{Text: err.Error()}}}, nil, nil
+func agreementFailed(call string, err error) (*mcp.CallToolResult, any, error) {
+	env := delivery.Local(delivery.NotSubmitted, call, 0, err)
+	return &mcp.CallToolResult{IsError: true}, agreementToolResult{Delivery: &env}, nil
 }
 
 func agreementErrorResult(out agreementToolResult, err error) (*mcp.CallToolResult, any, error) {
-	if err != nil && out.Agreement.Error == "" {
+	if out.Agreement.Error == "" && err != nil {
 		out.Agreement.Error = err.Error()
 	}
 	return &mcp.CallToolResult{IsError: true}, out, nil
@@ -458,6 +466,9 @@ func agreementErrorResult(out agreementToolResult, err error) (*mcp.CallToolResu
 
 func agreementResult(out agreementToolResult) (*mcp.CallToolResult, any, error) {
 	failed := out.Agreement.Kind == adapter.ResultRefused || out.Agreement.Kind == adapter.ResultConflict || out.Agreement.Kind == adapter.ResultUncertain
+	if out.Delivery != nil && out.Delivery.Outcome != "" && out.Delivery.Outcome != delivery.SwitchAccepted {
+		failed = true
+	}
 	if failed {
 		return &mcp.CallToolResult{IsError: true}, out, nil
 	}

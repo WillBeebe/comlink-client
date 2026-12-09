@@ -16,7 +16,7 @@ import stat
 import tempfile
 import time
 
-from .client import Comlink, ComlinkError, Event, TERMINAL
+from .client import Comlink, ComlinkError, Event, TERMINAL, is_delivery_accepted
 
 MAX_FRAME = 131072
 
@@ -272,7 +272,7 @@ class Receiver:
 
     async def say(self, ident, text):
         result = await self.link.tool('say', call=ident, text=text)
-        if result.get('sent') is not True: raise ManagedError('submission_failed')
+        if not is_delivery_accepted(result, 'say', expected_call=ident): raise ManagedError('submission_failed')
 
     async def receive(self, ident, call):
         callback = None

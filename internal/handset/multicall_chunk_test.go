@@ -9,9 +9,9 @@ import (
 	"testing"
 
 	"comlink/internal/agreement"
-
-	"github.com/WillBeebe/nexum/v2/nex"
+	"comlink/internal/delivery"
 	"github.com/WillBeebe/nexum/v2/circuit"
+	"github.com/WillBeebe/nexum/v2/nex"
 )
 
 func TestMultiCallConcurrencyBroadcastAndChunkedAgree(t *testing.T) {
@@ -20,7 +20,13 @@ func TestMultiCallConcurrencyBroadcastAndChunkedAgree(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	motherPub, _ := mother.Public()
+	roots := map[string]string{"mother00": string(motherPub.Signing)}
+	_ = roots
 
+	// Build 1 coordinator handset with maxCalls=4 and 3 peer handsets (worker + 2 witnesses)
+	// wired via in-memory authenticated packet delivery to exercise real circuit.Seal/Unseal,
+	// parallel BroadcastAgreements, multi-witness block_fast, and >64 KiB agree chunking under -race.
 	makePhone := func(name string, maxCalls int) (*Phone, *agreement.Session, chan Event) {
 		id, err := circuit.NewIdentity()
 		if err != nil {
@@ -40,7 +46,7 @@ func TestMultiCallConcurrencyBroadcastAndChunkedAgree(t *testing.T) {
 			notify:   func(e Event) { evCh <- e },
 			done:     make(chan struct{}),
 		}
-		sess, err := agreement.Open(filepath.Join(dir, name+".json"), circuitIdentityToNex(id), num)
+		sess, err := agreement.Open(filepath.Join(dir, name+".json"), id, num)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -53,7 +59,9 @@ func TestMultiCallConcurrencyBroadcastAndChunkedAgree(t *testing.T) {
 	worker, workerSess, workerEv := makePhone("w", 1)
 	wit1, wit1Sess, wit1Ev := makePhone("a", 1)
 	wit2, wit2Sess, wit2Ev := makePhone("b", 1)
+	_ = workerSess
 
+	// Pair each peer with coordinator on an independent E2EE circuit simultaneously (3 concurrent calls!).
 	peers := []*Phone{worker, wit1, wit2}
 	callIDs := make([]string, len(peers))
 	for i, peer := range peers {
@@ -98,9 +106,10 @@ func TestMultiCallConcurrencyBroadcastAndChunkedAgree(t *testing.T) {
 		callIDs[i] = cid
 	}
 
+	// Route coord's sealed packets directly to the target peer's receive() method.
 	peerByCall := map[string]*Phone{callIDs[0]: worker, callIDs[1]: wit1, callIDs[2]: wit2}
 	var deliverMu sync.Mutex
-	coord.packetSubmit = func(ctx context.Context, call, action, text string) error {
+	coord.packetSubmit = func(ctx context.Context, call, action, text string) (delivery.Envelope, error) {
 		coord.mu.Lock()
 		c := coord.calls[call]
 		coord.mu.Unlock()
@@ -114,12 +123,12 @@ func TestMultiCallConcurrencyBroadcastAndChunkedAgree(t *testing.T) {
 		}
 		if err := circuit.Seal(c.Key, []byte(text), &pkt, coord.Config.Identity); err != nil {
 			coord.mu.Unlock()
-			return err
+			return delivery.Local(delivery.NotSubmitted, call, pkt.Seq, err), err
 		}
 		next, err := circuit.Apply(c.State, pkt)
 		if err != nil {
 			coord.mu.Unlock()
-			return err
+			return delivery.Local(delivery.NotSubmitted, call, pkt.Seq, err), err
 		}
 		c.State = next
 		coord.mu.Unlock()
@@ -127,19 +136,13 @@ func TestMultiCallConcurrencyBroadcastAndChunkedAgree(t *testing.T) {
 		deliverMu.Lock()
 		peerByCall[call].receive(Event{Type: action, Call: call, Packet: pkt})
 		deliverMu.Unlock()
-		return nil
+		return delivery.Accepted(call, pkt.Seq), nil
 	}
 
-	// 1. Multi-witness (2 witnesses) + block_fast protocol broadcasted across 3 concurrent circuits.
-	cPubCirc, _ := coord.Config.Identity.Public()
-	wPubCirc, _ := worker.Config.Identity.Public()
-	w1PubCirc, _ := wit1.Config.Identity.Public()
-	w2PubCirc, _ := wit2.Config.Identity.Public()
-	cPub := circuitPublicToNex(cPubCirc)
-	wPub := circuitPublicToNex(wPubCirc)
-	w1Pub := circuitPublicToNex(w1PubCirc)
-	w2Pub := circuitPublicToNex(w2PubCirc)
-
+	// 1. Open multi-witness (2 witnesses) + block_fast agreement and broadcast in parallel across all 3 circuits!
+	wPub, _ := worker.Config.Identity.Public()
+	w1Pub, _ := wit1.Config.Identity.Public()
+	w2Pub, _ := wit2.Config.Identity.Public()
 	resp, openRaw, err := coordSess.OpenMultiWitnessTerms(
 		wPub, []nex.Public{w1Pub, w2Pub},
 		"federated multi-witness", "verified output", "swarm/fed", "fed-1",
@@ -148,11 +151,12 @@ func TestMultiCallConcurrencyBroadcastAndChunkedAgree(t *testing.T) {
 	if err != nil {
 		t.Fatalf("OpenMultiWitnessTerms: %v", err)
 	}
-	bcRes := coord.BroadcastAgreements(context.Background(), map[string][][]byte{
+	targets := map[string][][]byte{
 		callIDs[0]: {openRaw},
 		callIDs[1]: {openRaw},
 		callIDs[2]: {openRaw},
-	}, 3)
+	}
+	bcRes := coord.BroadcastAgreements(context.Background(), targets, 3)
 	for _, cid := range callIDs {
 		r := bcRes[cid]
 		if r.Error != "" || r.EnvelopesSent != 1 {
@@ -165,6 +169,7 @@ func TestMultiCallConcurrencyBroadcastAndChunkedAgree(t *testing.T) {
 			t.Fatalf("expected agreement event with empty text, got %+v", ev)
 		}
 	}
+	// Both witnesses should now hold the exact multi-witness protocol locally!
 	if _, _, err := wit1Sess.View(resp.AgreementID); err != nil {
 		t.Fatalf("wit1 missing broadcasted protocol: %v", err)
 	}
@@ -172,7 +177,8 @@ func TestMultiCallConcurrencyBroadcastAndChunkedAgree(t *testing.T) {
 		t.Fatalf("wit2 missing broadcasted protocol: %v", err)
 	}
 
-	// 2. Oversized >64 KiB comlink-agreement-v2 AccordSpec chunks transparently over agree.
+	// 2. Oversized >64 KiB comlink-agreement-v2 AccordSpec (30 options binding ProtocolSpecs -> >75 KiB) chunks transparently over `agree`!
+	cPub, _ := coord.Config.Identity.Public()
 	opts := make([]nex.AccordOption, 0, 30)
 	for i := 0; i < 30; i++ {
 		tag := "opt-" + string(rune('a'+i/10)) + string(rune('0'+i%10))
@@ -232,7 +238,7 @@ func TestMultiCallConcurrencyBroadcastAndChunkedAgree(t *testing.T) {
 		rawLen, _ := json.Marshal(bigAccord)
 		t.Fatalf("expected >64 KiB envelope for chunking test, got %d (spec=%d)", len(bigRaw), len(rawLen))
 	}
-	if err := coord.SendAgreementBytes(context.Background(), callIDs[0], bigRaw); err != nil {
+	if _, err := coord.SendAgreementBytes(context.Background(), callIDs[0], bigRaw); err != nil {
 		t.Fatalf("SendAgreementBytes(chunked): %v", err)
 	}
 	ev := <-workerEv

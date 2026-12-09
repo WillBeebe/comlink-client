@@ -93,6 +93,13 @@ func (n *Native) Open() (string, error) {
 	if err != nil {
 		return "", err
 	}
+	go func() {
+		select {
+		case <-ctx.Done():
+			p.Close()
+		case <-p.done:
+		}
+	}()
 	n.phone = p
 	n.cancel = cancel
 	n.release = release
@@ -139,22 +146,37 @@ func (n *Native) Contacts() (string, error) {
 	return string(raw), err
 }
 func (n *Native) SaveContact(name, number string, approved bool) error {
+	var dropPhone *Phone
+	var dropCancel context.CancelFunc
+	var dropRelease func()
 	n.mu.Lock()
-	defer n.mu.Unlock()
 	number, err := contactNumber(number)
 	if err != nil {
+		n.mu.Unlock()
 		return err
 	}
 	if err = n.book().save(Contact{Name: name, Number: number, CommunicationApproved: approved}); err != nil {
+		n.mu.Unlock()
 		return err
 	}
 	if !approved && n.peer == number && n.phone != nil {
 		// Revocation is immediate locally even when remote cleanup fails.
 		n.accepted = false
-		n.cancel()
-		n.phone.Close()
+		dropCancel, n.cancel = n.cancel, nil
+		dropPhone, n.phone = n.phone, nil
+		dropRelease, n.release = n.release, nil
 		n.call = ""
 		n.peer = ""
+	}
+	n.mu.Unlock()
+	if dropCancel != nil {
+		dropCancel()
+	}
+	if dropPhone != nil {
+		dropPhone.Close()
+	}
+	if dropRelease != nil {
+		dropRelease()
 	}
 	return nil
 }
@@ -234,6 +256,73 @@ func (n *Native) Act(action, text string) error {
 	return err
 }
 
+// Agree signs (when unsigned) and verifies an ActionCardReply with the local
+// owner's Ed25519 identity, enforces the <= 3500 B cap, and sends the signed
+// reply over the active, accepted, locally trusted call.
+func (n *Native) Agree(callID, actionCardReplyJSON string) error {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	if n.phone == nil || n.call == "" {
+		return errors.New("no live conversation")
+	}
+	callID = strings.TrimSpace(callID)
+	if callID == "" || callID != n.call {
+		return errors.New("call mismatch")
+	}
+	if !n.accepted {
+		return errors.New("answered conversation required")
+	}
+	_, approved, err := n.permission(n.peer)
+	if err != nil {
+		return err
+	}
+	if !approved {
+		return errors.New("explicit contact trust required")
+	}
+	rawInput := strings.TrimSpace(strings.TrimPrefix(actionCardReplyJSON, ActionCardReplyWirePrefix))
+	if rawInput == "" || len(rawInput) > MaxActionCardReplyBytes {
+		return errors.New("action_card_reply JSON must be 1–3500 bytes")
+	}
+	var reply ActionCardReply
+	if err := json.Unmarshal([]byte(rawInput), &reply); err != nil {
+		return err
+	}
+	if reply.Schema == "" {
+		reply.Schema = ActionCardReplySchema
+	}
+	if reply.CallID == "" {
+		reply.CallID = callID
+	} else if reply.CallID != callID {
+		return errors.New("action_card_reply call_id mismatch")
+	}
+	selfNum := n.phone.Config.Credential.Number
+	if reply.SignerNumber == "" {
+		reply.SignerNumber = selfNum
+	} else if reply.SignerNumber != selfNum {
+		return errors.New("action_card_reply signer_number mismatch")
+	}
+	ownerPub, err := n.phone.Config.Identity.Public()
+	if err != nil {
+		return err
+	}
+	if len(reply.Signature) == 0 && len(reply.OwnerPubKey) == 0 {
+		reply, err = SignActionCardReply(n.phone.Config.Identity, reply)
+		if err != nil {
+			return err
+		}
+	} else if err := VerifyActionCardReply(reply, ownerPub); err != nil {
+		return err
+	}
+	wireBytes, err := reply.MarshalJSONBounded()
+	if err != nil {
+		return err
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 25*time.Second)
+	defer cancel()
+	_, err = n.phone.submit(ctx, callID, "say", string(wireBytes))
+	return err
+}
+
 // NextEvent returns only authenticated handset events; call on a background queue.
 // There must be one consumer. Empty means no event during the bounded wait.
 func (n *Native) NextEvent() (string, error) {
@@ -291,13 +380,27 @@ func (n *Native) NextEvent() (string, error) {
 			return "", nil
 		}
 	}
+	eventType := e.Type
+	eventText := e.Text
+	var cardPtr *ActionCard
+	if e.Type == "say" {
+		if card, isCard, cardErr := ParseActionCardWire(e.Text); isCard {
+			if cardErr != nil {
+				return "", nil
+			}
+			eventType = "action_card"
+			eventText = ""
+			cardPtr = &card
+		}
+	}
 	// Do not expose keys, credentials, signatures or the internal envelope to UI.
 	out := struct {
-		Type string `json:"type"`
-		Call string `json:"call,omitempty"`
-		Peer string `json:"peer,omitempty"`
-		Text string `json:"text,omitempty"`
-	}{e.Type, e.Call, e.Packet.From, e.Text}
+		Type       string      `json:"type"`
+		Call       string      `json:"call,omitempty"`
+		Peer       string      `json:"peer,omitempty"`
+		Text       string      `json:"text,omitempty"`
+		ActionCard *ActionCard `json:"action_card,omitempty"`
+	}{eventType, e.Call, e.Packet.From, eventText, cardPtr}
 	raw, err := json.Marshal(out)
 	return string(raw), err
 }

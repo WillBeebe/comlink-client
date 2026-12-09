@@ -16,4 +16,7 @@ func (c *Client) SaveContact(name, number string, approved bool) error {
 }
 func (c *Client) Dial(number string) (string, error) { return c.native.Dial(number) }
 func (c *Client) Act(action, text string) error      { return c.native.Act(action, text) }
-func (c *Client) NextEvent() (string, error)         { return c.native.NextEvent() }
+func (c *Client) Agree(callID, actionCardReplyJSON string) error {
+	return c.native.Agree(callID, actionCardReplyJSON)
+}
+func (c *Client) NextEvent() (string, error) { return c.native.NextEvent() }

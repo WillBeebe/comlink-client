@@ -39,7 +39,7 @@ func (b addressBook) access(change func(*[]Contact) error) ([]Contact, error) {
 		return nil, errors.New("persistent contacts require a local handset profile")
 	}
 	// A separate lock survives atomic file replacement and coordinates sessions.
-	fd, err := syscall.Open(b.path+".lock", syscall.O_CREAT|syscall.O_RDWR|syscall.O_NOFOLLOW, 0600)
+	fd, err := syscall.Open(b.path+".lock", syscall.O_CREAT|syscall.O_RDWR|syscall.O_NOFOLLOW|syscall.O_CLOEXEC, 0600)
 	if err != nil {
 		return nil, err
 	}
@@ -90,6 +90,10 @@ func (b addressBook) access(change func(*[]Contact) error) ([]Contact, error) {
 		}
 		if err = os.Rename(f.Name(), b.path); err != nil {
 			return nil, err
+		}
+		if dir, dirErr := os.Open(filepath.Dir(b.path)); dirErr == nil {
+			_ = dir.Sync()
+			_ = dir.Close()
 		}
 	}
 	return contacts, nil

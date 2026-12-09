@@ -45,4 +45,9 @@ func TestSetupRefusesUnsafeStateAndServerCommands(t *testing.T) {
 			t.Fatal(command)
 		}
 	}
+	for _, bad := range []string{"0", "129", "-1"} {
+		if e := run([]string{"mcp", "--max-calls", bad}); e == nil {
+			t.Fatalf("expected invalid max-calls %s to fail", bad)
+		}
+	}
 }

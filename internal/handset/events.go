@@ -6,6 +6,7 @@ import (
 	"errors"
 	"sync"
 
+	"comlink/internal/delivery"
 	"github.com/modelcontextprotocol/go-sdk/jsonrpc"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
@@ -29,18 +30,37 @@ type LiveEvent struct {
 }
 
 func supportsEvents(session *mcp.ServerSession) bool {
+	return experimentalVersion(session, EventCapability) == EventVersion
+}
+
+func supportsOutcomes(session *mcp.ServerSession) bool {
+	return experimentalVersion(session, delivery.Capability) == delivery.Version
+}
+
+func experimentalVersion(session *mcp.ServerSession, name string) int {
 	p := session.InitializeParams()
 	if p == nil || p.Capabilities == nil {
-		return false
+		return 0
 	}
-	raw, err := json.Marshal(p.Capabilities.Experimental[EventCapability])
+	raw, err := json.Marshal(p.Capabilities.Experimental[name])
 	if err != nil {
-		return false
+		return 0
 	}
 	var capability struct {
 		Version int `json:"version"`
 	}
-	return json.Unmarshal(raw, &capability) == nil && capability.Version == EventVersion
+	if json.Unmarshal(raw, &capability) != nil {
+		return 0
+	}
+	return capability.Version
+}
+
+// RuntimeCapabilities is the required local MCP client contract.
+func RuntimeCapabilities() *mcp.ClientCapabilities {
+	return &mcp.ClientCapabilities{Experimental: map[string]any{
+		EventCapability:     map[string]int{"version": EventVersion},
+		delivery.Capability: map[string]int{"version": delivery.Version},
+	}}
 }
 
 // eventTransport uses the SDK's concurrency-safe transport interface to send
