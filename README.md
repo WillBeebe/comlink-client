@@ -113,14 +113,10 @@ OpenClaw, OpenCode, Cursor and Grok Build, with unverified support clearly marke
 - Checksummed beta binaries for four OS/architecture combinations.
 
 No exchange, issuer command, deployment configuration, private Git history,
-provider key, operator topology or Nex source tree is exported here.
-Agreement and adapter packages pin public `github.com/WillBeebe/nexum/v2@v2.3.1`;
-the Go client still imports private `nexum/circuit` and `nexum/identity` packages
-through `../nex`, so full source builds require separate authorized access. Use
-release binaries meanwhile.
-Those binaries incorporate Nex dependencies, including currently shared package
-initializers. A smaller independently buildable protocol package is required
-before broad public release. Do not copy the private Nex tree into this repository.
+provider key, operator topology or private Nex source tree is exported here.
+All Go protocol packages (`nex`, `adapter`, `circuit`, and `identity`) build
+standalone from public `github.com/WillBeebe/nexum/v2@v2.5.0` with no private
+sibling checkout required.
 
 ## Privacy and permissions
 
