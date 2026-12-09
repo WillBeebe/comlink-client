@@ -11,7 +11,7 @@ import (
 	"comlink/internal/agreement"
 
 	"github.com/WillBeebe/nexum/v2/nex"
-	"nexum/circuit"
+	"github.com/WillBeebe/nexum/v2/circuit"
 )
 
 func TestMultiCallConcurrencyBroadcastAndChunkedAgree(t *testing.T) {

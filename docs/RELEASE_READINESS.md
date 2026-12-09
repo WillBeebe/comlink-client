@@ -20,16 +20,15 @@
 The existing private Origin service repository and Nex source tree remain private.
 Changing this repository's visibility does not authorize their publication.
 
-## Reproduce a private beta
+## Reproduce a standalone build
 
-With an authorized, clean sibling Nex checkout at
-`d14c615f2e29b49c83bae1ba643489de9514ee0e`, Go 1.26 or newer, and this checkout:
+With Go 1.26 or newer and this checkout (no private sibling Nex checkout required; uses public `github.com/WillBeebe/nexum/v2@v2.5.0`):
 
 ```sh
-go test ./cmd/comlink
-go vet ./cmd/comlink ./internal/...
-python3 -m unittest discover -s tests
-python3 scripts/build.py
+GOWORK=off go test -race ./cmd/comlink ./internal/...
+GOWORK=off go vet ./cmd/comlink ./internal/...
+PYTHONPATH=python python3 -m unittest discover -s tests
+python3 scripts/build.py --version 2.2.0 --out dist/v2.2.0
 ```
 
 The build strips local paths/VCS embedding, disables CGO, gathers notices, and

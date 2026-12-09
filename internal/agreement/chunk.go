@@ -8,7 +8,7 @@ import (
 	"errors"
 	"sync"
 
-	"nexum/circuit"
+	"github.com/WillBeebe/nexum/v2/circuit"
 )
 
 const (

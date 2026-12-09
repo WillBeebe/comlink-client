@@ -14,8 +14,8 @@ import (
 	"sort"
 	"time"
 
-	"nexum/circuit"
-	"nexum/identity"
+	"github.com/WillBeebe/nexum/v2/circuit"
+	"github.com/WillBeebe/nexum/v2/identity"
 )
 
 const SubjectNamespace = "agent.comlink.public/v1"

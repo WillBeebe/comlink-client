@@ -2,7 +2,7 @@ package handset
 
 import (
 	"encoding/json"
-	"nexum/circuit"
+	"github.com/WillBeebe/nexum/v2/circuit"
 	"path/filepath"
 	"strings"
 	"testing"

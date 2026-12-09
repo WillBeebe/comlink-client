@@ -5,7 +5,7 @@ import (
 	"path/filepath"
 	"testing"
 
-	"nexum/circuit"
+	"github.com/WillBeebe/nexum/v2/circuit"
 	"github.com/WillBeebe/nexum/v2/nex"
 )
 

@@ -20,7 +20,7 @@ import (
 
 	"comlink/internal/admission"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
-	"nexum/circuit"
+	"github.com/WillBeebe/nexum/v2/circuit"
 )
 
 // PublicProfile creates endpoint keys before the first network operation. A

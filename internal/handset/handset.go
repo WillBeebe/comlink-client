@@ -23,7 +23,7 @@ import (
 
 	"github.com/WillBeebe/nexum/v2/nex"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
-	"nexum/circuit"
+	"github.com/WillBeebe/nexum/v2/circuit"
 )
 
 type Config struct {

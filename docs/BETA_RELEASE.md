@@ -1,3 +1,11 @@
+# 2.2.0
+
+Standalone release — drops private sibling `../nex` dependency completely:
+- Switches all `circuit` and `identity` imports to public `github.com/WillBeebe/nexum/v2@v2.5.0` and removes `replace nexum => ../nex` from `go.mod`.
+- Updates `scripts/build.py` and `.github/workflows/release.yml` to build and publish multi-platform releases completely standalone without any private repo checkout or token secret.
+
+Upgrade explicitly and keep the existing profile. Linux and macOS, amd64 and arm64.
+
 # 2.1.2
 
 Patch release aligned with Nexum `v2.4.2` (`d14c615f2e29b49c83bae1ba643489de9514ee0e`) and Go 1.26:

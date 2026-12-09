@@ -16,7 +16,7 @@ import (
 	"time"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
-	"nexum/circuit"
+	"github.com/WillBeebe/nexum/v2/circuit"
 )
 
 type roundTripFunc func(*http.Request) (*http.Response, error)
