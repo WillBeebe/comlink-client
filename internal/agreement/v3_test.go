@@ -716,3 +716,349 @@ func TestV3EnvelopeValidationAndStoreTamperFailsClosed(t *testing.T) {
 		t.Fatal("reopening corrupted .v3 store succeeded; expected failure")
 	}
 }
+
+func TestV3TwoPhaseTallyAntiEquivocationAndCensorshipFailsClosed(t *testing.T) {
+	dir := t.TempDir()
+	aliceID, alicePub := newV3TestID(t)
+	bobID, bobPub := newV3TestID(t)
+	carolID, carolPub := newV3TestID(t)
+
+	alice, err := Open(filepath.Join(dir, "alice"), aliceID, "acme")
+	if err != nil {
+		t.Fatal(err)
+	}
+	bob, err := Open(filepath.Join(dir, "bob"), bobID, "acme")
+	if err != nil {
+		t.Fatal(err)
+	}
+	carol, err := Open(filepath.Join(dir, "carol"), carolID, "acme")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	tallyKey := getTestSealedTallyKey(t)
+	spec := nex.TwoPhaseSealedAccordSpec{
+		AccordID:            "accord-equiv-v3",
+		Nonce:               "equiv-nonce-1",
+		Purpose:             "Anti-equivocation check",
+		Scope:               "release/v3",
+		Participants:        []nex.Public{alicePub, bobPub, carolPub},
+		AuthorizedProposers: []string{alicePub.ID()},
+		FreezeAuthority:     alicePub.ID(),
+		TallyAuthority:      alicePub.ID(),
+		PaillierPublicKey:   tallyKey.PublicKey(),
+		Voters: []nex.TwoPhaseVoter{
+			{Actor: bobPub.ID(), Weight: 1},
+			{Actor: carolPub.ID(), Weight: 2},
+		},
+		MinProposals: 2,
+		MaxOptions:   3,
+		BallotMode:   nex.BallotSingleChoice,
+		TieBreak:     nex.TieBreakLexicographicID,
+	}
+
+	// Open, propose, and freeze on Alice & Bob cleanly.
+	_, openEnv, err := alice.OpenTwoPhaseAccord(spec)
+	if err != nil {
+		t.Fatal(err)
+	}
+	deliverV3ViaChunking(t, alice, bob, openEnv)
+	deliverV3ViaChunking(t, alice, carol, openEnv)
+
+	opt1 := makeV3Option("opt-a", "Choice A", 1)
+	opt2 := makeV3Option("opt-b", "Choice B", 2)
+	_, p1Env, err := alice.ProposeTwoPhaseOption("accord-equiv-v3", opt1, 100)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, p2Env, err := alice.ProposeTwoPhaseOption("accord-equiv-v3", opt2, 110)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, env := range [][]byte{p1Env, p2Env} {
+		deliverV3ViaChunking(t, alice, bob, env)
+		deliverV3ViaChunking(t, alice, carol, env)
+	}
+	_, freezeEnv, err := alice.FreezeTwoPhaseProposals("accord-equiv-v3", 120)
+	if err != nil {
+		t.Fatal(err)
+	}
+	deliverV3ViaChunking(t, alice, bob, freezeEnv)
+	deliverV3ViaChunking(t, alice, carol, freezeEnv)
+
+	// Bob votes opt-a (wt 1); Carol votes opt-b (wt 2). Both reach Bob.
+	rat := nex.Hash("equiv-rat")
+	_, bobBallotEnv, err := bob.VoteTwoPhaseSealed("accord-equiv-v3", map[string]nex.BallotPosition{
+		"opt-a": nex.BallotApprove,
+		"opt-b": nex.BallotDissent,
+	}, rat, 130)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, carolBallotEnv, err := carol.VoteTwoPhaseSealed("accord-equiv-v3", map[string]nex.BallotPosition{
+		"opt-a": nex.BallotDissent,
+		"opt-b": nex.BallotApprove,
+	}, rat, 135)
+	if err != nil {
+		t.Fatal(err)
+	}
+	deliverV3ViaChunking(t, bob, alice, bobBallotEnv)
+	deliverV3ViaChunking(t, carol, bob, carolBallotEnv)
+
+	bobBundleBeforeTally, err := bob.ExportTwoPhaseBundle("accord-equiv-v3")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(bobBundleBeforeTally.Ballots) != 2 {
+		t.Fatalf("expected 2 ballots on bob before tally, got %d", len(bobBundleBeforeTally.Ballots))
+	}
+
+	// Build a standalone parallel TwoPhaseSealedAccord to simulate a malicious TallyAuthority equivocating cleanly:
+	// Attack 1 (Pre-tally ballot suppression): Alice tallies ONLY Bob's ballot (omitting Carol!) -> opt-a wins instead of opt-b!
+	// Wait: note Alice locally did NOT deliver carolBallotEnv to Alice above, so alice.TallyTwoPhaseAccord only sees Bob's ballot!
+	_, censoredTallyEnv, err := alice.TallyTwoPhaseAccord("accord-equiv-v3", tallyKey, 150)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := bob.IncomingWithAck(censoredTallyEnv, alicePub); !errors.Is(err, nex.ErrTwoPhaseTally) {
+		t.Fatalf("censored-ballot tally err = %v, want ErrTwoPhaseTally", err)
+	}
+
+	// Attack 2 (Pre-tally Freeze split-brain substitution): fresh Freeze F2 (ts=121) + tally with Carol & Bob ballots -> MUST fail with ErrTwoPhaseFreezeMismatch!
+	splitAcc, err := nex.NewTwoPhaseSealedAccord(spec)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := splitAcc.ProposeOption(aliceID, opt1, 100); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := splitAcc.ProposeOption(aliceID, opt2, 110); err != nil {
+		t.Fatal(err)
+	}
+	splitFreeze, err := splitAcc.FreezeProposals(aliceID, 121)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sbBob, _ := nex.EncryptTwoPhaseSealedBallot(spec, splitFreeze, bobID, map[string]nex.BallotPosition{"opt-a": nex.BallotDissent, "opt-b": nex.BallotApprove}, rat, 130)
+	sbCarol, _ := nex.EncryptTwoPhaseSealedBallot(spec, splitFreeze, carolID, map[string]nex.BallotPosition{"opt-a": nex.BallotApprove, "opt-b": nex.BallotDissent}, rat, 135)
+	_ = splitAcc.CastSealedBallot(sbBob)
+	_ = splitAcc.CastSealedBallot(sbCarol)
+	if _, err := splitAcc.Tally(aliceID, tallyKey, 155); err != nil {
+		t.Fatal(err)
+	}
+	splitBundle := splitAcc.Bundle()
+	if err := nex.VerifyTwoPhaseSealedAccord(splitBundle); err != nil {
+		t.Fatal(err)
+	}
+	splitCmdHash, _ := hashV3Object(nex.TwoPhaseTallySignDomain, splitBundle.Tally)
+	splitRaw, _ := encode(Envelope{Kind: kindTwoPhaseTally, ProtocolID: spec.AccordID, TwoPhaseBundle: &splitBundle, Sender: alicePub, CommandHash: splitCmdHash})
+	if _, _, err := bob.IncomingWithAck(splitRaw, alicePub); !errors.Is(err, nex.ErrTwoPhaseFreezeMismatch) {
+		t.Fatalf("split-brain freeze tally err = %v, want ErrTwoPhaseFreezeMismatch", err)
+	}
+
+	// Deliver Carol's ballot to a fresh honest Alice tally instance so honest T1 tallies BOTH Bob + Carol (winner opt-b).
+	honestAcc, err := nex.NewTwoPhaseSealedAccord(spec)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, p := range bobBundleBeforeTally.Proposals {
+		if err := honestAcc.RecordSignedProposal(p); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := honestAcc.FreezeProposals(aliceID, bobBundleBeforeTally.Freeze.FreezeTimestamp); err != nil {
+		t.Fatal(err)
+	}
+	for _, b := range bobBundleBeforeTally.Ballots {
+		// Re-encrypt/re-use same Freeze? Wait: honestAcc generated same CommitmentDigest ONLY if same TS + options -> identical Freeze!
+		// Just verify honestAcc matches exact Freeze commitment:
+		if honestAcc.FreezeCommitment().CommitmentDigest != b.FreezeCommitmentDigest {
+			t.Fatalf("deterministic Freeze commitment mismatch")
+		}
+		if err := honestAcc.CastSealedBallot(b); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := honestAcc.Tally(aliceID, tallyKey, 160); err != nil {
+		t.Fatal(err)
+	}
+	honestT1 := honestAcc.Bundle()
+	t1Hash, _ := hashV3Object(nex.TwoPhaseTallySignDomain, honestT1.Tally)
+	t1Raw, _ := encode(Envelope{Kind: kindTwoPhaseTally, ProtocolID: spec.AccordID, TwoPhaseBundle: &honestT1, Sender: alicePub, CommandHash: t1Hash})
+	if ackRaw, _, err := bob.IncomingWithAck(t1Raw, alicePub); err != nil || len(ackRaw) == 0 {
+		t.Fatalf("honest T1 IncomingWithAck err=%v ackLen=%d", err, len(ackRaw))
+	}
+
+	// Identical re-delivery of T1 MUST succeed idempotently!
+	if ackRaw, _, err := bob.IncomingWithAck(t1Raw, alicePub); err != nil || len(ackRaw) == 0 {
+		t.Fatalf("idempotent T1 redelivery err=%v ackLen=%d", err, len(ackRaw))
+	}
+
+	// Attack 3 (Post-tally equivocation): build T2 with same Freeze & ballots but different TalliedAt (161), passing VerifyTwoPhaseSealedAccord.
+	equivAcc, _ := nex.NewTwoPhaseSealedAccord(spec)
+	for _, p := range bobBundleBeforeTally.Proposals {
+		_ = equivAcc.RecordSignedProposal(p)
+	}
+	_, _ = equivAcc.FreezeProposals(aliceID, bobBundleBeforeTally.Freeze.FreezeTimestamp)
+	for _, b := range bobBundleBeforeTally.Ballots {
+		_ = equivAcc.CastSealedBallot(b)
+	}
+	if _, err := equivAcc.Tally(aliceID, tallyKey, 161); err != nil {
+		t.Fatal(err)
+	}
+	honestT2 := equivAcc.Bundle()
+	t2Hash, _ := hashV3Object(nex.TwoPhaseTallySignDomain, honestT2.Tally)
+	t2Raw, _ := encode(Envelope{Kind: kindTwoPhaseTally, ProtocolID: spec.AccordID, TwoPhaseBundle: &honestT2, Sender: alicePub, CommandHash: t2Hash})
+	if _, _, err := bob.IncomingWithAck(t2Raw, alicePub); !errors.Is(err, nex.ErrTwoPhaseTally) {
+		t.Fatalf("post-tally equivocating T2 err = %v, want ErrTwoPhaseTally", err)
+	}
+
+	// Confirm Bob's finalized view still holds T1 (TalliedAt == 160, winner opt-b).
+	bView, err := bob.ViewTwoPhaseAccord(spec.AccordID)
+	if err != nil || bView.State.Bundle.Tally.TalliedAt != 160 || bView.WinningOptionID != "opt-b" {
+		t.Fatalf("bob view corrupted after equivocation attempts: %+v, err=%v", bView, err)
+	}
+
+	// Threshold branch equivocation & post-tally late partial check.
+	dist, err := nex.NewThresholdKeyDistribution(1024, 2, []nex.Public{alicePub, bobPub, carolPub})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer dist.WipeShares()
+
+	tSpec := nex.TwoPhaseSealedAccordSpec{
+		AccordID:             "accord-thresh-equiv-v3",
+		Nonce:                "teq-nonce-1",
+		Purpose:              "Threshold anti-equivocation",
+		Scope:                "release/v3",
+		Participants:         []nex.Public{alicePub, bobPub, carolPub},
+		AuthorizedProposers:  []string{alicePub.ID()},
+		FreezeAuthority:      alicePub.ID(),
+		TallyAuthority:       alicePub.ID(),
+		PaillierPublicKey:    dist.PublicKey.NBytes(),
+		ThresholdPublicKey:   dist.PublicKey,
+		ThresholdAuthorities: dist.Authorities,
+		Voters: []nex.TwoPhaseVoter{
+			{Actor: bobPub.ID(), Weight: 1},
+			{Actor: carolPub.ID(), Weight: 1},
+		},
+		MinProposals: 2,
+		MaxOptions:   2,
+		BallotMode:   nex.BallotSingleChoice,
+	}
+
+	// Prepare two parallel threshold accords with same freeze/ballots to produce conflicting T1 ({a,b}) and T2 ({a,c}).
+	mkThreshAccord := func() (*nex.TwoPhaseSealedAccord, nex.TwoPhaseThresholdSnapshot) {
+		acc, _ := nex.NewTwoPhaseSealedAccord(tSpec)
+		_, _ = acc.ProposeOption(aliceID, opt1, 100)
+		_, _ = acc.ProposeOption(aliceID, opt2, 110)
+		fr, _ := acc.FreezeProposals(aliceID, 120)
+		bb, _ := nex.EncryptTwoPhaseSealedBallot(tSpec, fr, bobID, map[string]nex.BallotPosition{"opt-a": nex.BallotApprove}, rat, 130)
+		bc, _ := nex.EncryptTwoPhaseSealedBallot(tSpec, fr, carolID, map[string]nex.BallotPosition{"opt-a": nex.BallotApprove}, rat, 135)
+		_ = acc.CastSealedBallot(bb)
+		_ = acc.CastSealedBallot(bc)
+		sn, _ := nex.PrepareTwoPhaseThresholdSnapshot(acc, dist.PublicKey)
+		return acc, sn
+	}
+
+	accT1, snapT1 := mkThreshAccord()
+	// Copy exact ballots/freeze into accT2 so Freeze & Snapshot match, only differing in partial subset {alice,carol}!
+	b1 := accT1.Bundle()
+	accT2, _ := nex.NewTwoPhaseSealedAccord(tSpec)
+	for _, p := range b1.Proposals {
+		_ = accT2.RecordSignedProposal(p)
+	}
+	_, _ = accT2.FreezeProposals(aliceID, b1.Freeze.FreezeTimestamp)
+	for _, b := range b1.Ballots {
+		_ = accT2.CastSealedBallot(b)
+	}
+
+	shAlice, _ := dist.TakeShare(alicePub.ID())
+	defer shAlice.Wipe()
+	shBob, _ := dist.TakeShare(bobPub.ID())
+	defer shBob.Wipe()
+	shCarol, _ := dist.TakeShare(carolPub.ID())
+	defer shCarol.Wipe()
+
+	pA, _ := nex.ComputeTwoPhaseThresholdPartial(dist.PublicKey, dist.Authorities, snapT1, aliceID, shAlice, 150)
+	pB, _ := nex.ComputeTwoPhaseThresholdPartial(dist.PublicKey, dist.Authorities, snapT1, bobID, shBob, 155)
+	pC, _ := nex.ComputeTwoPhaseThresholdPartial(dist.PublicKey, dist.Authorities, snapT1, carolID, shCarol, 160)
+
+	tb1, err := nex.FinalizeTwoPhaseThresholdTally(accT1, dist.PublicKey, dist.Authorities, []nex.TwoPhaseThresholdPartialDecryption{pA, pB}, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tb2, err := nex.FinalizeTwoPhaseThresholdTally(accT2, dist.PublicKey, dist.Authorities, []nex.TwoPhaseThresholdPartialDecryption{pA, pC}, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	tb1Raw, _ := encode(Envelope{Kind: kindTwoPhaseTally, ProtocolID: tSpec.AccordID, TwoPhaseThresholdBundle: &tb1, Sender: alicePub, CommandHash: tb1.ThresholdTally.TallyDigest})
+	tb2Raw, _ := encode(Envelope{Kind: kindTwoPhaseTally, ProtocolID: tSpec.AccordID, TwoPhaseThresholdBundle: &tb2, Sender: alicePub, CommandHash: tb2.ThresholdTally.TallyDigest})
+
+	// Pre-tally threshold anti-censorship: seed bob with tSpec + open + proposals + freeze + both ballots, then reject a censored threshold tally omitting carol's ballot!
+	tOpenRaw, _ := encode(Envelope{Kind: kindTwoPhaseOpen, ProtocolID: tSpec.AccordID, TwoPhaseSpec: &tSpec, Sender: alicePub, CommandHash: b1.Proposals[0].SpecDigest})
+	if _, _, err := bob.IncomingWithAck(tOpenRaw, alicePub); err != nil {
+		t.Fatalf("bob threshold open: %v", err)
+	}
+	for _, prop := range b1.Proposals {
+		ph, _ := hashV3Object(nex.TwoPhaseProposalSignDomain, prop)
+		pr, _ := encode(Envelope{Kind: kindTwoPhasePropose, ProtocolID: tSpec.AccordID, TwoPhaseProposal: &prop, Sender: alicePub, CommandHash: ph})
+		if _, _, err := bob.IncomingWithAck(pr, alicePub); err != nil {
+			t.Fatalf("bob threshold propose: %v", err)
+		}
+	}
+	frRaw, _ := encode(Envelope{Kind: kindTwoPhaseFreeze, ProtocolID: tSpec.AccordID, TwoPhaseFreeze: b1.Freeze, Sender: alicePub, CommandHash: b1.Freeze.CommitmentDigest})
+	if _, _, err := bob.IncomingWithAck(frRaw, alicePub); err != nil {
+		t.Fatalf("bob threshold freeze: %v", err)
+	}
+	for _, bal := range b1.Ballots {
+		bh, _ := hashV3Object(nex.TwoPhaseBallotSignDomain, bal)
+		fromPub := bobPub
+		if bal.VoterID == carolPub.ID() {
+			fromPub = carolPub
+		}
+		br, _ := encode(Envelope{Kind: kindTwoPhaseBallot, ProtocolID: tSpec.AccordID, TwoPhaseBallot: &bal, Sender: fromPub, CommandHash: bh})
+		if _, _, err := bob.IncomingWithAck(br, fromPub); err != nil {
+			t.Fatalf("bob threshold ballot: %v", err)
+		}
+	}
+	censAcc, _ := nex.NewTwoPhaseSealedAccord(tSpec)
+	for _, p := range b1.Proposals {
+		_ = censAcc.RecordSignedProposal(p)
+	}
+	_, _ = censAcc.FreezeProposals(aliceID, b1.Freeze.FreezeTimestamp)
+	_ = censAcc.CastSealedBallot(b1.Ballots[0]) // omits b1.Ballots[1]
+	censSnap, _ := nex.PrepareTwoPhaseThresholdSnapshot(censAcc, dist.PublicKey)
+	cpA, _ := nex.ComputeTwoPhaseThresholdPartial(dist.PublicKey, dist.Authorities, censSnap, aliceID, shAlice, 150)
+	cpB, _ := nex.ComputeTwoPhaseThresholdPartial(dist.PublicKey, dist.Authorities, censSnap, bobID, shBob, 155)
+	censTB, err := nex.FinalizeTwoPhaseThresholdTally(censAcc, dist.PublicKey, dist.Authorities, []nex.TwoPhaseThresholdPartialDecryption{cpA, cpB}, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	censRaw, _ := encode(Envelope{Kind: kindTwoPhaseTally, ProtocolID: tSpec.AccordID, TwoPhaseThresholdBundle: &censTB, Sender: alicePub, CommandHash: censTB.ThresholdTally.TallyDigest})
+	if _, _, err := bob.IncomingWithAck(censRaw, alicePub); !errors.Is(err, nex.ErrTwoPhaseTally) {
+		t.Fatalf("censored threshold tally err = %v, want ErrTwoPhaseTally", err)
+	}
+
+	// Deliver honest tb1 to bob -> accepted!
+	if ackRaw, _, err := bob.IncomingWithAck(tb1Raw, alicePub); err != nil || len(ackRaw) == 0 {
+		t.Fatalf("honest tb1 IncomingWithAck err=%v ackLen=%d", err, len(ackRaw))
+	}
+	// Identical re-delivery of tb1 -> idempotent!
+	if _, _, err := bob.IncomingWithAck(tb1Raw, alicePub); err != nil {
+		t.Fatalf("idempotent threshold tb1 redelivery: %v", err)
+	}
+	// Equivocating threshold bundle tb2 -> MUST fail closed (ErrTwoPhaseTally)!
+	if _, _, err := bob.IncomingWithAck(tb2Raw, alicePub); !errors.Is(err, nex.ErrTwoPhaseTally) {
+		t.Fatalf("equivocating threshold tb2 err = %v, want ErrTwoPhaseTally", err)
+	}
+	// Late partial pC from Carol AFTER tb1 already finalized -> MUST fail closed (ErrTwoPhasePhase)!
+	if _, _, err := bob.SubmitTwoPhaseThresholdPartial(tSpec.AccordID, snapT1, pC); !errors.Is(err, nex.ErrTwoPhasePhase) {
+		t.Fatalf("late partial post-tally err = %v, want ErrTwoPhasePhase", err)
+	}
+	// Re-submitting already-included pA idempotently -> OK!
+	if _, _, err := bob.SubmitTwoPhaseThresholdPartial(tSpec.AccordID, snapT1, pA); err != nil {
+		t.Fatalf("idempotent post-tally partial retry err = %v", err)
+	}
+}

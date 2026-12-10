@@ -1815,6 +1815,28 @@ func (s *Session) applyVerifiedThresholdPartialLocked(st *TwoPhaseAccordState, s
 	if st.ThresholdSnapshot != nil && st.ThresholdSnapshot.AggregateDigest != snap.AggregateDigest {
 		return nex.ErrTwoPhaseTally
 	}
+	if st.Phase == nex.TwoPhaseTallied {
+		if partial != nil {
+			for _, existing := range st.ThresholdPartials {
+				if existing.AuthorityIndex == partial.AuthorityIndex &&
+					existing.AuthorityActor == partial.AuthorityActor &&
+					existing.AggregateDigest == partial.AggregateDigest &&
+					bytes.Equal(existing.Signature, partial.Signature) {
+					return nil
+				}
+			}
+			for _, existing := range st.ThresholdPartials {
+				if existing.AuthorityIndex == partial.AuthorityIndex || existing.AuthorityActor == partial.AuthorityActor {
+					return nex.ErrThresholdDuplicateShare
+				}
+			}
+			return nex.ErrTwoPhasePhase
+		}
+		if st.ThresholdSnapshot != nil && st.ThresholdSnapshot.AggregateDigest == snap.AggregateDigest {
+			return nil
+		}
+		return nex.ErrTwoPhasePhase
+	}
 	if st.ThresholdSnapshot == nil {
 		snapCopy := snap
 		st.ThresholdSnapshot = &snapCopy
@@ -1879,6 +1901,113 @@ func (s *Session) incomingTwoPhaseThresholdPartialLocked(env Envelope, rawPlain 
 	return s.signAckEnvelopeLocked(ack)
 }
 
+func validateIncomingTallyAgainstExistingLocked(
+	existing TwoPhaseAccordState,
+	specDigest string,
+	incomingBundle nex.TwoPhaseSealedAccordBundle,
+	incomingThreshold *nex.TwoPhaseThresholdTallyResult,
+	cmdHash string,
+) (idempotent bool, err error) {
+	if existing.SpecDigest != specDigest {
+		return false, adapter.ErrForeign
+	}
+	if existing.Phase == nex.TwoPhaseTallied || existing.Bundle.Tally != nil || existing.ThresholdTally != nil {
+		if incomingThreshold != nil {
+			if existing.Bundle.Tally != nil || existing.ThresholdTally == nil || existing.ThresholdTally.TallyDigest != incomingThreshold.TallyDigest {
+				return false, nex.ErrTwoPhaseTally
+			}
+			b1, err1 := json.Marshal(existing.ThresholdTally)
+			b2, err2 := json.Marshal(incomingThreshold)
+			if err1 != nil || err2 != nil || !bytes.Equal(b1, b2) {
+				return false, nex.ErrTwoPhaseTally
+			}
+			return true, nil
+		}
+		if existing.ThresholdTally != nil || existing.Bundle.Tally == nil {
+			return false, nex.ErrTwoPhaseTally
+		}
+		existingHash, herr := hashV3Object(nex.TwoPhaseTallySignDomain, existing.Bundle.Tally)
+		if herr != nil || existingHash != cmdHash || !bytes.Equal(existing.Bundle.Tally.Signature, incomingBundle.Tally.Signature) {
+			return false, nex.ErrTwoPhaseTally
+		}
+		b1, err1 := json.Marshal(existing.Bundle.Tally)
+		b2, err2 := json.Marshal(incomingBundle.Tally)
+		if err1 != nil || err2 != nil || !bytes.Equal(b1, b2) {
+			return false, nex.ErrTwoPhaseTally
+		}
+		return true, nil
+	}
+
+	if existing.Bundle.Freeze != nil {
+		if incomingBundle.Freeze == nil ||
+			incomingBundle.Freeze.CommitmentDigest != existing.Bundle.Freeze.CommitmentDigest ||
+			incomingBundle.Freeze.FreezeTimestamp != existing.Bundle.Freeze.FreezeTimestamp ||
+			!bytes.Equal(incomingBundle.Freeze.Signature, existing.Bundle.Freeze.Signature) {
+			return false, nex.ErrTwoPhaseFreezeMismatch
+		}
+	}
+
+	if len(incomingBundle.Proposals) < len(existing.Bundle.Proposals) ||
+		(existing.Bundle.Freeze != nil && len(incomingBundle.Proposals) != len(existing.Bundle.Proposals)) {
+		return false, nex.ErrTwoPhaseFreezeMismatch
+	}
+	for i, ep := range existing.Bundle.Proposals {
+		ip := incomingBundle.Proposals[i]
+		if ip.ProposalSeq != ep.ProposalSeq || ip.ProposerID != ep.ProposerID ||
+			ip.Option.ID != ep.Option.ID || ip.ProposedAt != ep.ProposedAt ||
+			!bytes.Equal(ip.Signature, ep.Signature) {
+			return false, nex.ErrTwoPhaseFreezeMismatch
+		}
+	}
+
+	incomingAttests := make(map[string]nex.TwoPhaseSignedAttest, len(incomingBundle.Attests))
+	for _, ia := range incomingBundle.Attests {
+		incomingAttests[ia.Payload.EvidenceID] = ia
+	}
+	for _, ea := range existing.Bundle.Attests {
+		ia, ok := incomingAttests[ea.Payload.EvidenceID]
+		if !ok || ia.Height != ea.Height || ia.AttesterID != ea.AttesterID || !bytes.Equal(ia.Signature, ea.Signature) {
+			return false, nex.ErrAccordEvidence
+		}
+	}
+
+	incomingBallots := make(map[string]nex.TwoPhaseSealedBallot, len(incomingBundle.Ballots))
+	for _, ib := range incomingBundle.Ballots {
+		incomingBallots[ib.VoterID] = ib
+	}
+	for _, eb := range existing.Bundle.Ballots {
+		ib, ok := incomingBallots[eb.VoterID]
+		if !ok {
+			return false, nex.ErrTwoPhaseTally
+		}
+		if ib.CastAt != eb.CastAt || !bytes.Equal(ib.Signature, eb.Signature) {
+			return false, nex.ErrTwoPhaseEquivocation
+		}
+	}
+
+	if incomingThreshold == nil {
+		if existing.ThresholdSnapshot != nil || len(existing.ThresholdPartials) > 0 {
+			return false, nex.ErrTwoPhaseTally
+		}
+	} else {
+		if existing.ThresholdSnapshot != nil && incomingThreshold.Snapshot.AggregateDigest != existing.ThresholdSnapshot.AggregateDigest {
+			return false, nex.ErrTwoPhaseTally
+		}
+		incomingPartials := make(map[int]nex.TwoPhaseThresholdPartialDecryption, len(incomingThreshold.PartialDecryptions))
+		for _, ip := range incomingThreshold.PartialDecryptions {
+			incomingPartials[ip.AuthorityIndex] = ip
+		}
+		for _, ep := range existing.ThresholdPartials {
+			if ip, ok := incomingPartials[ep.AuthorityIndex]; ok {
+				if ip.AuthorityActor != ep.AuthorityActor || ip.AggregateDigest != ep.AggregateDigest || !bytes.Equal(ip.Signature, ep.Signature) {
+					return false, nex.ErrThresholdDuplicateShare
+				}
+			}
+		}
+	}
+	return false, nil
+}
+
 func (s *Session) incomingTwoPhaseTallyLocked(env Envelope, _ []byte) ([]byte, error) {
 	if env.TwoPhaseThresholdBundle != nil {
 		tb := *env.TwoPhaseThresholdBundle
@@ -1899,22 +2028,32 @@ func (s *Session) incomingTwoPhaseTallyLocked(env Envelope, _ []byte) ([]byte, e
 			return nil, err
 		}
 		specDigest := hex.EncodeToString(specDigestBytes[:])
-		if existing, lerr := s.loadTwoPhaseStateLocked(tb.Accord.Spec.AccordID); lerr == nil && existing.SpecDigest != specDigest {
-			return nil, adapter.ErrForeign
+		existing, lerr := s.loadTwoPhaseStateLocked(tb.Accord.Spec.AccordID)
+		if lerr != nil && !errors.Is(lerr, nex.ErrNotFound) {
+			return nil, lerr
 		}
-		snap := tb.ThresholdTally.Snapshot
-		st := TwoPhaseAccordState{
-			SpecDigest:        specDigest,
-			Phase:             nex.TwoPhaseTallied,
-			Bundle:            tb.Accord,
-			ThresholdSnapshot: &snap,
-			ThresholdPartials: tb.ThresholdTally.PartialDecryptions,
-			ThresholdTally:    tb.ThresholdTally,
+		idempotent := false
+		if lerr == nil {
+			idempotent, err = validateIncomingTallyAgainstExistingLocked(existing, specDigest, tb.Accord, tb.ThresholdTally, env.CommandHash)
+			if err != nil {
+				return nil, err
+			}
 		}
-		if err := s.saveTwoPhaseStateLocked(st); err != nil {
-			return nil, err
+		if !idempotent {
+			snap := tb.ThresholdTally.Snapshot
+			st := TwoPhaseAccordState{
+				SpecDigest:        specDigest,
+				Phase:             nex.TwoPhaseTallied,
+				Bundle:            tb.Accord,
+				ThresholdSnapshot: &snap,
+				ThresholdPartials: tb.ThresholdTally.PartialDecryptions,
+				ThresholdTally:    tb.ThresholdTally,
+			}
+			if err := s.saveTwoPhaseStateLocked(st); err != nil {
+				return nil, err
+			}
+			delete(s.twoPhaseLive, tb.Accord.Spec.AccordID)
 		}
-		delete(s.twoPhaseLive, tb.Accord.Spec.AccordID)
 		ack := AckPayload{ProtocolID: env.ProtocolID, CommandHash: env.CommandHash, ReceiptHead: env.CommandHash, Phase: string(nex.TwoPhaseTallied)}
 		_, _ = s.markV3PeerAckLocked(env.ProtocolID, env.Sender.ID(), ack)
 		return s.signAckEnvelopeLocked(ack)
@@ -1939,18 +2078,28 @@ func (s *Session) incomingTwoPhaseTallyLocked(env Envelope, _ []byte) ([]byte, e
 		return nil, err
 	}
 	specDigest := hex.EncodeToString(specDigestBytes[:])
-	if existing, lerr := s.loadTwoPhaseStateLocked(b.Spec.AccordID); lerr == nil && existing.SpecDigest != specDigest {
-		return nil, adapter.ErrForeign
+	existing, lerr := s.loadTwoPhaseStateLocked(b.Spec.AccordID)
+	if lerr != nil && !errors.Is(lerr, nex.ErrNotFound) {
+		return nil, lerr
 	}
-	st := TwoPhaseAccordState{
-		SpecDigest: specDigest,
-		Phase:      nex.TwoPhaseTallied,
-		Bundle:     b,
+	idempotent := false
+	if lerr == nil {
+		idempotent, err = validateIncomingTallyAgainstExistingLocked(existing, specDigest, b, nil, env.CommandHash)
+		if err != nil {
+			return nil, err
+		}
 	}
-	if err := s.saveTwoPhaseStateLocked(st); err != nil {
-		return nil, err
+	if !idempotent {
+		st := TwoPhaseAccordState{
+			SpecDigest: specDigest,
+			Phase:      nex.TwoPhaseTallied,
+			Bundle:     b,
+		}
+		if err := s.saveTwoPhaseStateLocked(st); err != nil {
+			return nil, err
+		}
+		delete(s.twoPhaseLive, b.Spec.AccordID)
 	}
-	delete(s.twoPhaseLive, b.Spec.AccordID)
 	ack := AckPayload{ProtocolID: env.ProtocolID, CommandHash: env.CommandHash, ReceiptHead: env.CommandHash, Phase: string(nex.TwoPhaseTallied)}
 	_, _ = s.markV3PeerAckLocked(env.ProtocolID, env.Sender.ID(), ack)
 	return s.signAckEnvelopeLocked(ack)
