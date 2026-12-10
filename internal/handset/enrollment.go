@@ -19,7 +19,7 @@ import (
 	"time"
 
 	"comlink/internal/admission"
-	"github.com/WillBeebe/nexum/v2/circuit"
+	"github.com/WillBeebe/nexum/v3/circuit"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
 

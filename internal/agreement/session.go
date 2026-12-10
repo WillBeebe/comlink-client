@@ -13,8 +13,8 @@ import (
 	"sync"
 	"unicode"
 
-	"github.com/WillBeebe/nexum/v2/adapter"
-	"github.com/WillBeebe/nexum/v2/nex"
+	"github.com/WillBeebe/nexum/v3/adapter"
+	"github.com/WillBeebe/nexum/v3/nex"
 )
 
 const nonceIndexStoreKey = "__nonce_index__"
@@ -56,6 +56,8 @@ type Session struct {
 	box           *adapter.Outbox
 	peerSync      *peerSyncStore
 	handoffs      *peerSyncStore
+	v3            *peerSyncStore
+	twoPhaseLive  map[string]*nex.TwoPhaseSealedAccord
 	auth          *adapter.ProtocolAuthority
 }
 
@@ -95,6 +97,10 @@ func Open(profile string, identity nex.Identity, tenant string) (*Session, error
 	if err != nil {
 		return nil, err
 	}
+	v3Store, err := openPeerSyncStore(profile+".v3", key)
+	if err != nil {
+		return nil, err
+	}
 	sess := &Session{
 		tenant:        tenant,
 		identity:      identity,
@@ -105,6 +111,8 @@ func Open(profile string, identity nex.Identity, tenant string) (*Session, error
 		box:           box,
 		peerSync:      peerSync,
 		handoffs:      handoffs,
+		v3:            v3Store,
+		twoPhaseLive:  make(map[string]*nex.TwoPhaseSealedAccord),
 		auth:          &adapter.ProtocolAuthority{Tenant: tenant, Store: store},
 	}
 	sess.mu.Lock()
@@ -524,6 +532,11 @@ func (s *Session) IncomingWithAck(plain []byte, sender nex.Public) ([]byte, bool
 	case kindHandoff:
 		ackRaw, err := s.incomingHandoffLocked(env)
 		return ackRaw, false, err
+	case kindTwoPhaseOpen, kindTwoPhasePropose, kindTwoPhaseAttest, kindTwoPhaseFreeze,
+		kindTwoPhaseBallot, kindTwoPhaseTally, kindTwoPhaseThresholdPartial,
+		kindCausalSoD, kindStreamingReport:
+		ackRaw, err := s.incomingV3Locked(env, plain)
+		return ackRaw, false, err
 	default:
 		return nil, false, adapter.ErrForeign
 	}
@@ -689,6 +702,11 @@ func (s *Session) incomingAckLocked(env Envelope) error {
 				return adapter.ErrForeign
 			}
 			return s.markAccordPeerAckLocked(env.ProtocolID, env.Sender.ID(), *env.Ack)
+		}
+	}
+	if s.v3 != nil {
+		if handled, err := s.markV3PeerAckLocked(env.ProtocolID, env.Sender.ID(), *env.Ack); handled || err != nil {
+			return err
 		}
 	}
 	if s.handoffs != nil {
@@ -1025,7 +1043,7 @@ func (s *Session) reconcileAllPeerSyncLocked() error {
 			return errors.New("agreement: unindexed or corrupt peer sync record")
 		}
 	}
-	return nil
+	return s.reconcileV3Locked()
 }
 
 func (s *Session) recordSyncStepLocked(protocolID string, participants []nex.Public, requestID, cmdHash string, envBytes []byte) error {

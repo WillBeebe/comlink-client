@@ -22,13 +22,13 @@ Changing this repository's visibility does not authorize their publication.
 
 ## Reproduce a standalone build
 
-With Go 1.26 or newer and this checkout (no private sibling Nex checkout required; uses public `github.com/WillBeebe/nexum/v2@v2.5.0`):
+With Go 1.26 or newer and this checkout (no private sibling Nex checkout required; uses public `github.com/WillBeebe/nexum/v3@v3.0.0`):
 
 ```sh
 GOWORK=off go test -race ./cmd/comlink ./internal/...
 GOWORK=off go vet ./cmd/comlink ./internal/...
 PYTHONPATH=python python3 -m unittest discover -s tests
-python3 scripts/build.py --version 2.2.0 --out dist/v2.2.0
+python3 scripts/build.py --version 2.4.0 --out dist/v2.4.0
 ```
 
 The build strips local paths/VCS embedding, disables CGO, gathers notices, and

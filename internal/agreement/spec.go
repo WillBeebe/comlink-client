@@ -3,7 +3,7 @@ package agreement
 import (
 	"slices"
 
-	"github.com/WillBeebe/nexum/v2/nex"
+	"github.com/WillBeebe/nexum/v3/nex"
 )
 
 // Terms parameterizes real immutable agreement specifications without embedding

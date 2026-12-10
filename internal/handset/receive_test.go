@@ -5,7 +5,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/WillBeebe/nexum/v2/circuit"
+	"github.com/WillBeebe/nexum/v3/circuit"
 )
 
 type receiveRig struct {

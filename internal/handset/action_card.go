@@ -11,7 +11,7 @@ import (
 	"unicode"
 	"unicode/utf8"
 
-	"github.com/WillBeebe/nexum/v2/circuit"
+	"github.com/WillBeebe/nexum/v3/circuit"
 )
 
 const (

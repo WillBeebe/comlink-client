@@ -1,7 +1,7 @@
 # Collaboration with Nexum and nex
 
 These five applications use the Nexum framework through its public `nex` Go
-client: `github.com/WillBeebe/nexum/v2/nex`. There is one public module, not separate
+client: `github.com/WillBeebe/nexum/v3/nex`. There is one public module, not separate
 Nexum, nex and nexus library downloads. The helpers in `internal/lab` delegate to
 that client; the application code supplies predicates and resource policy.
 
@@ -12,7 +12,7 @@ this directory; root `go test ./...` does not include this nested module.
 
 ## Install and run
 
-The examples pin **Nexum v2.4.0**. Use Go 1.25 or newer. Both repositories are public. See the [Nexum installation guide](https://github.com/WillBeebe/nexum/blob/main/docs/INSTALL.md).
+The examples pin **Nexum v3.0.0**. Use Go 1.25 or newer. Both repositories are public. See the [Nexum installation guide](https://github.com/WillBeebe/nexum/blob/main/docs/INSTALL.md).
 No local Nexum checkout or module replacement is needed.
 
 From the client checkout:
@@ -58,11 +58,11 @@ deadline closeouts), `GoalStore` / `GoalPlan.ReadyTasks` /
 `TaskHandoff` proofs), durable/SQL fence coordinators in `adapter`, and
 canonical JSON receipt commitments, `Accord` / `AccordGate` conditional DAGs,
 Paillier sealed ballots, and SQL checkpoint stores (`OpenSQL*Store`) under
-`github.com/WillBeebe/nexum/v2`. These five labs keep their original local
+`github.com/WillBeebe/nexum/v3` (plus Nexum v3.0.0 `TwoPhaseSealedAccord`, `(t,n)` threshold partial decryptions, `CausalSoD`, and `StreamingWorkReport`). These five labs keep their original local
 application flow. For durable, return/handoff, and coordination integration,
 follow the
 [Nexum guide](https://github.com/WillBeebe/nexum/blob/main/docs/DURABLE_AGREEMENTS.md)
-and `go run github.com/WillBeebe/nexum/v2/examples/durable-retry@v2.4.0`,
-`.../return-handoff@v2.4.0`, `.../reconcile-handoff@v2.4.0`,
-`.../coordination@v2.4.0`, `.../accord@v2.4.0`, and
-`.../policy-graph@v2.4.0`.
+and `go run github.com/WillBeebe/nexum/v3/examples/durable-retry@v3.0.0`,
+`.../return-handoff@v3.0.0`, `.../reconcile-handoff@v3.0.0`,
+`.../coordination@v3.0.0`, `.../accord@v3.0.0`, and
+`.../policy-graph@v3.0.0`.

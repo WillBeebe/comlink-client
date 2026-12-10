@@ -115,7 +115,7 @@ OpenClaw, OpenCode, Cursor and Grok Build, with unverified support clearly marke
 No exchange, issuer command, deployment configuration, private Git history,
 provider key, operator topology or private Nex source tree is exported here.
 All Go protocol packages (`nex`, `adapter`, `circuit`, and `identity`) build
-standalone from public `github.com/WillBeebe/nexum/v2@v2.5.0` with no private
+standalone from public `github.com/WillBeebe/nexum/v3@v3.0.0` with no private
 sibling checkout required.
 
 ## Privacy and permissions

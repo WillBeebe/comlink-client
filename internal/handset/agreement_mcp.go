@@ -8,8 +8,8 @@ import (
 	"comlink/internal/agreement"
 	"comlink/internal/delivery"
 
-	"github.com/WillBeebe/nexum/v2/adapter"
-	"github.com/WillBeebe/nexum/v2/nex"
+	"github.com/WillBeebe/nexum/v3/adapter"
+	"github.com/WillBeebe/nexum/v3/nex"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
@@ -171,7 +171,7 @@ func addAgreementTools(server *mcp.Server, get func() (*Phone, error)) {
 		conv, _ := sess.PeerConvergence(in.ProtocolID)
 		return nil, map[string]any{"view": view, "work_succeeded": work, "peer_convergence": conv}, nil
 	})
-	mcp.AddTool(server, &mcp.Tool{Name: "agreement_reconcile", Description: "Resend the original signed Nexum bytes after unknown, crash, or for a third-party witness joining an agreement. Does not call Prepare and does not replay say. Peer delivery requires an answered call. Omit request to reconcile both due unresolved commands and un-converged remote peer envelopes."}, func(ctx context.Context, _ *mcp.CallToolRequest, in struct {
+	mcp.AddTool(server, &mcp.Tool{Name: "agreement_reconcile", Description: "Resend the original signed Nexum bytes after unknown, crash, or for a third-party witness joining an agreement. Does not call Prepare and does not replay say. Peer delivery requires an answered call. Omit request to reconcile both unresolved local items and un-converged remote peer envelopes."}, func(ctx context.Context, _ *mcp.CallToolRequest, in struct {
 		Call    string `json:"call,omitempty"`
 		Request string `json:"request,omitempty"`
 	}) (*mcp.CallToolResult, any, error) {
@@ -210,6 +210,8 @@ func addAgreementTools(server *mcp.Server, get func() (*Phone, error)) {
 				fillAgreementView(sess, item.Item.AgreementID, &one)
 				sent = append(sent, one)
 			}
+			// Also deliver any locally resolved open/apply envelopes that the connected peer
+			// on in.Call has not yet cryptographically acknowledged (Gap 3 & Gap 6)!
 			var peerSynced int
 			if in.Call != "" {
 				peer, _, perr := p.acceptedPeer(in.Call)
@@ -230,6 +232,7 @@ func addAgreementTools(server *mcp.Server, get func() (*Phone, error)) {
 			}
 			return nil, map[string]any{"reconciled": sent, "peer_envelopes_sent": peerSynced}, nil
 		}
+
 		resp, raw, err := sess.Reconcile(in.Request, true)
 		out := agreementToolResult{Agreement: resp, Phase: resp.Phase}
 		fillAgreementView(sess, resp.AgreementID, &out)
@@ -254,13 +257,14 @@ func addAgreementTools(server *mcp.Server, get func() (*Phone, error)) {
 			}
 			return agreementErrorResult(out, err)
 		}
-		if in.Call == "" || len(raw) == 0 {
+		if in.Call == "" {
 			return agreementResult(out)
 		}
 		peer, _, perr := p.acceptedPeer(in.Call)
 		if perr != nil {
 			return agreementFailed(in.Call, perr)
 		}
+		// Ensure causal prerequisites (such as open) up to in.Request are sent first in exact stored bytes!
 		pendingEnvs, _ := sess.PendingPeerEnvelopes(peer.ID(), in.Request)
 		if len(pendingEnvs) > 0 {
 			var lastEnv delivery.Envelope
@@ -311,6 +315,12 @@ func addAgreementTools(server *mcp.Server, get func() (*Phone, error)) {
 					continue
 				}
 				batch = append(batch, aEnvs...)
+				v3Envs, verr := sess.PendingV3Envelopes(peer.ID(), in.AccordID)
+				if verr != nil {
+					errorsByCall[callID] = verr.Error()
+					continue
+				}
+				batch = append(batch, v3Envs...)
 			} else {
 				pEnvs, perr2 := sess.PendingPeerEnvelopes(peer.ID(), in.Request)
 				if perr2 != nil {
@@ -320,6 +330,10 @@ func addAgreementTools(server *mcp.Server, get func() (*Phone, error)) {
 				batch = append(batch, pEnvs...)
 				aEnvs, _ := sess.PendingAccordEnvelopes(peer.ID(), "")
 				batch = append(batch, aEnvs...)
+				if in.Request == "" {
+					v3Envs, _ := sess.PendingV3Envelopes(peer.ID(), "")
+					batch = append(batch, v3Envs...)
+				}
 			}
 			targets[callID] = batch
 		}
@@ -409,6 +423,371 @@ func addAgreementTools(server *mcp.Server, get func() (*Phone, error)) {
 		}
 		return nil, out, nil
 	})
+	addV3AgreementTools(server, get)
+}
+
+func v3ToolSchema(req []string, props map[string]map[string]any) json.RawMessage {
+	obj := map[string]any{
+		"type":                 "object",
+		"additionalProperties": false,
+		"properties":           props,
+	}
+	if len(req) > 0 {
+		obj["required"] = req
+	}
+	raw, _ := json.Marshal(obj)
+	return raw
+}
+
+func addV3AgreementTools(server *mcp.Server, get func() (*Phone, error)) {
+	sendIfCall := func(ctx context.Context, p *Phone, call string, raw []byte, out map[string]any) (*mcp.CallToolResult, any, error) {
+		if call == "" {
+			return nil, out, nil
+		}
+		env, err := sendAgreement(ctx, p, call, raw)
+		out["delivery"] = env
+		if err != nil {
+			out["error"] = err.Error()
+			return &mcp.CallToolResult{IsError: true}, out, nil
+		}
+		return nil, out, nil
+	}
+	v3Err := func(call string, err error) (*mcp.CallToolResult, any, error) {
+		out := map[string]any{"error": err.Error()}
+		if call != "" {
+			env := delivery.Local(delivery.NotSubmitted, call, 0, err)
+			out["delivery"] = env
+		}
+		return &mcp.CallToolResult{IsError: true}, out, nil
+	}
+	objProp := func() map[string]any { return map[string]any{"type": "object", "additionalProperties": true} }
+	nullableObjProp := func() map[string]any {
+		return map[string]any{"type": []string{"object", "null"}, "additionalProperties": true}
+	}
+
+	mcp.AddTool(server, &mcp.Tool{Name: "twophase_open", InputSchema: v3ToolSchema([]string{"spec"}, map[string]map[string]any{
+		"call": {"type": "string"},
+		"spec": objProp(),
+	}), Description: "Open a Nexum v3 TwoPhaseSealedAccord (supporting Phase-1 dynamic proposals, FreezeOptionsCommitment, NXOR01 CDS94 ballots, and single-key or Threshold Paillier tallies) and optionally send over an answered call."}, func(ctx context.Context, _ *mcp.CallToolRequest, in struct {
+		Call string                       `json:"call,omitempty"`
+		Spec nex.TwoPhaseSealedAccordSpec `json:"spec"`
+	}) (*mcp.CallToolResult, any, error) {
+		var p *Phone
+		var sess *agreement.Session
+		var err error
+		if in.Call != "" {
+			p, sess, _, _, err = agreementCall(get, in.Call)
+		} else {
+			p, sess, err = agreementSession(get)
+		}
+		if err != nil {
+			return v3Err(in.Call, err)
+		}
+		view, raw, err := sess.OpenTwoPhaseAccord(in.Spec)
+		if err != nil {
+			return v3Err(in.Call, err)
+		}
+		return sendIfCall(ctx, p, in.Call, raw, map[string]any{"view": view, "peer_convergence": view.Peers})
+	})
+
+	mcp.AddTool(server, &mcp.Tool{Name: "twophase_propose", InputSchema: v3ToolSchema([]string{"accord_id", "option"}, map[string]map[string]any{
+		"call":        {"type": "string"},
+		"accord_id":   {"type": "string"},
+		"option":      objProp(),
+		"proposed_at": {"type": "integer"},
+	}), Description: "Submit and sign a Phase-1 candidate option proposal on a TwoPhaseSealedAccord via comlink-agreement-v3."}, func(ctx context.Context, _ *mcp.CallToolRequest, in struct {
+		Call       string           `json:"call,omitempty"`
+		AccordID   string           `json:"accord_id"`
+		Option     nex.AccordOption `json:"option"`
+		ProposedAt int64            `json:"proposed_at,omitempty"`
+	}) (*mcp.CallToolResult, any, error) {
+		var p *Phone
+		var sess *agreement.Session
+		var err error
+		if in.Call != "" {
+			p, sess, _, _, err = agreementCall(get, in.Call)
+		} else {
+			p, sess, err = agreementSession(get)
+		}
+		if err != nil {
+			return v3Err(in.Call, err)
+		}
+		view, raw, err := sess.ProposeTwoPhaseOption(in.AccordID, in.Option, in.ProposedAt)
+		if err != nil {
+			return v3Err(in.Call, err)
+		}
+		return sendIfCall(ctx, p, in.Call, raw, map[string]any{"view": view, "peer_convergence": view.Peers})
+	})
+
+	mcp.AddTool(server, &mcp.Tool{Name: "twophase_attest", InputSchema: v3ToolSchema([]string{"accord_id", "payload", "height"}, map[string]map[string]any{
+		"call":      {"type": "string"},
+		"accord_id": {"type": "string"},
+		"payload":   objProp(),
+		"height":    {"type": "integer", "minimum": 1},
+	}), Description: "Replay and sign an upstream TaskHandoff or ProtocolBundle EvidenceSlot attestation for a TwoPhaseSealedAccord."}, func(ctx context.Context, _ *mcp.CallToolRequest, in struct {
+		Call     string            `json:"call,omitempty"`
+		AccordID string            `json:"accord_id"`
+		Payload  nex.AttestPayload `json:"payload"`
+		Height   uint64            `json:"height"`
+	}) (*mcp.CallToolResult, any, error) {
+		var p *Phone
+		var sess *agreement.Session
+		var err error
+		if in.Call != "" {
+			p, sess, _, _, err = agreementCall(get, in.Call)
+		} else {
+			p, sess, err = agreementSession(get)
+		}
+		if err != nil {
+			return v3Err(in.Call, err)
+		}
+		view, raw, err := sess.AttestTwoPhaseEvidence(in.AccordID, in.Payload, in.Height)
+		if err != nil {
+			return v3Err(in.Call, err)
+		}
+		return sendIfCall(ctx, p, in.Call, raw, map[string]any{"view": view, "peer_convergence": view.Peers})
+	})
+
+	mcp.AddTool(server, &mcp.Tool{Name: "twophase_freeze", InputSchema: v3ToolSchema([]string{"accord_id"}, map[string]map[string]any{
+		"call":             {"type": "string"},
+		"accord_id":        {"type": "string"},
+		"freeze_timestamp": {"type": "integer"},
+	}), Description: "Atomically freeze Phase-1 options with FreezeOptionsCommitment and transition the TwoPhaseSealedAccord to Phase-2 sealed voting."}, func(ctx context.Context, _ *mcp.CallToolRequest, in struct {
+		Call            string `json:"call,omitempty"`
+		AccordID        string `json:"accord_id"`
+		FreezeTimestamp int64  `json:"freeze_timestamp,omitempty"`
+	}) (*mcp.CallToolResult, any, error) {
+		var p *Phone
+		var sess *agreement.Session
+		var err error
+		if in.Call != "" {
+			p, sess, _, _, err = agreementCall(get, in.Call)
+		} else {
+			p, sess, err = agreementSession(get)
+		}
+		if err != nil {
+			return v3Err(in.Call, err)
+		}
+		view, raw, err := sess.FreezeTwoPhaseProposals(in.AccordID, in.FreezeTimestamp)
+		if err != nil {
+			return v3Err(in.Call, err)
+		}
+		return sendIfCall(ctx, p, in.Call, raw, map[string]any{"view": view, "peer_convergence": view.Peers})
+	})
+
+	mcp.AddTool(server, &mcp.Tool{Name: "twophase_vote", InputSchema: v3ToolSchema([]string{"accord_id", "choices", "rationale_hash"}, map[string]map[string]any{
+		"call":           {"type": "string"},
+		"accord_id":      {"type": "string"},
+		"choices":        objProp(),
+		"rationale_hash": {"type": "string"},
+		"cast_at":        {"type": "integer"},
+	}), Description: "Encrypt and cast a binary NXOR01 CDS94 sealed ballot bound to FreezeOptionsCommitment via comlink-agreement-v3."}, func(ctx context.Context, _ *mcp.CallToolRequest, in struct {
+		Call          string                        `json:"call,omitempty"`
+		AccordID      string                        `json:"accord_id"`
+		Choices       map[string]nex.BallotPosition `json:"choices"`
+		RationaleHash string                        `json:"rationale_hash"`
+		CastAt        int64                         `json:"cast_at,omitempty"`
+	}) (*mcp.CallToolResult, any, error) {
+		var p *Phone
+		var sess *agreement.Session
+		var err error
+		if in.Call != "" {
+			p, sess, _, _, err = agreementCall(get, in.Call)
+		} else {
+			p, sess, err = agreementSession(get)
+		}
+		if err != nil {
+			return v3Err(in.Call, err)
+		}
+		view, raw, err := sess.VoteTwoPhaseSealed(in.AccordID, in.Choices, in.RationaleHash, in.CastAt)
+		if err != nil {
+			return v3Err(in.Call, err)
+		}
+		return sendIfCall(ctx, p, in.Call, raw, map[string]any{"view": view, "peer_convergence": view.Peers})
+	})
+
+	mcp.AddTool(server, &mcp.Tool{Name: "twophase_threshold_partial", InputSchema: v3ToolSchema([]string{"accord_id"}, map[string]map[string]any{
+		"call":             {"type": "string"},
+		"accord_id":        {"type": "string"},
+		"prepare_snapshot": {"type": "boolean"},
+		"snapshot":         nullableObjProp(),
+		"partial":          nullableObjProp(),
+	}), Description: "Prepare a homomorphic ThresholdSnapshot or verify & submit an authority's Chaum-Pedersen TwoPhaseThresholdPartialDecryption share over comlink-agreement-v3."}, func(ctx context.Context, _ *mcp.CallToolRequest, in struct {
+		Call            string                                  `json:"call,omitempty"`
+		AccordID        string                                  `json:"accord_id"`
+		PrepareSnapshot bool                                    `json:"prepare_snapshot,omitempty"`
+		Snapshot        *nex.TwoPhaseThresholdSnapshot          `json:"snapshot,omitempty"`
+		Partial         *nex.TwoPhaseThresholdPartialDecryption `json:"partial,omitempty"`
+	}) (*mcp.CallToolResult, any, error) {
+		var p *Phone
+		var sess *agreement.Session
+		var err error
+		if in.Call != "" {
+			p, sess, _, _, err = agreementCall(get, in.Call)
+		} else {
+			p, sess, err = agreementSession(get)
+		}
+		if err != nil {
+			return v3Err(in.Call, err)
+		}
+		if in.PrepareSnapshot && in.Partial == nil {
+			snap, raw, err := sess.PrepareTwoPhaseThresholdSnapshot(in.AccordID)
+			if err != nil {
+				return v3Err(in.Call, err)
+			}
+			return sendIfCall(ctx, p, in.Call, raw, map[string]any{"snapshot": snap})
+		}
+		if in.Partial == nil {
+			return v3Err(in.Call, errors.New("partial or prepare_snapshot=true required"))
+		}
+		var snap nex.TwoPhaseThresholdSnapshot
+		if in.Snapshot != nil {
+			snap = *in.Snapshot
+		} else {
+			v, verr := sess.ViewTwoPhaseAccord(in.AccordID)
+			if verr != nil {
+				return v3Err(in.Call, verr)
+			}
+			if v.State.ThresholdSnapshot == nil {
+				return v3Err(in.Call, errors.New("threshold snapshot unavailable; pass snapshot or prepare_snapshot=true first"))
+			}
+			snap = *v.State.ThresholdSnapshot
+		}
+		view, raw, err := sess.SubmitTwoPhaseThresholdPartial(in.AccordID, snap, *in.Partial)
+		if err != nil {
+			return v3Err(in.Call, err)
+		}
+		return sendIfCall(ctx, p, in.Call, raw, map[string]any{"view": view, "peer_convergence": view.Peers})
+	})
+
+	mcp.AddTool(server, &mcp.Tool{Name: "twophase_tally", InputSchema: v3ToolSchema([]string{"accord_id"}, map[string]map[string]any{
+		"call":                {"type": "string"},
+		"accord_id":           {"type": "string"},
+		"tally_private_state": nullableObjProp(),
+		"threshold":           {"type": "boolean"},
+		"tallied_at":          {"type": "integer"},
+	}), Description: "Finalize either a single-authority GMR tally or a >=t Lagrange threshold tally on a frozen TwoPhaseSealedAccord and send the offline-verifiable bundle."}, func(ctx context.Context, _ *mcp.CallToolRequest, in struct {
+		Call              string                       `json:"call,omitempty"`
+		AccordID          string                       `json:"accord_id"`
+		TallyPrivateState *nex.SealedTallyPrivateState `json:"tally_private_state,omitempty"`
+		Threshold         bool                         `json:"threshold,omitempty"`
+		TalliedAt         int64                        `json:"tallied_at,omitempty"`
+	}) (*mcp.CallToolResult, any, error) {
+		var p *Phone
+		var sess *agreement.Session
+		var err error
+		if in.Call != "" {
+			p, sess, _, _, err = agreementCall(get, in.Call)
+		} else {
+			p, sess, err = agreementSession(get)
+		}
+		if err != nil {
+			return v3Err(in.Call, err)
+		}
+		if in.Threshold {
+			tb, view, raw, err := sess.FinalizeTwoPhaseThresholdTally(in.AccordID, in.TalliedAt)
+			if err != nil {
+				return v3Err(in.Call, err)
+			}
+			return sendIfCall(ctx, p, in.Call, raw, map[string]any{"view": view, "threshold_bundle": tb, "peer_convergence": view.Peers})
+		}
+		var tallyKey *nex.SealedTallyKey
+		if in.TallyPrivateState != nil {
+			tallyKey, err = nex.RestoreSealedTallyKey(*in.TallyPrivateState)
+			if err != nil {
+				return v3Err(in.Call, err)
+			}
+		}
+		view, raw, err := sess.TallyTwoPhaseAccord(in.AccordID, tallyKey, in.TalliedAt)
+		if err != nil {
+			return v3Err(in.Call, err)
+		}
+		return sendIfCall(ctx, p, in.Call, raw, map[string]any{"view": view, "peer_convergence": view.Peers})
+	})
+
+	mcp.AddTool(server, &mcp.Tool{Name: "twophase_view", InputSchema: v3ToolSchema([]string{"accord_id"}, map[string]map[string]any{
+		"accord_id": {"type": "string"},
+	}), Description: "Read local TwoPhaseAccordView, phase, ballots, threshold partials, winner/deadlock, and per-peer convergence status."}, func(_ context.Context, _ *mcp.CallToolRequest, in struct {
+		AccordID string `json:"accord_id"`
+	}) (*mcp.CallToolResult, any, error) {
+		_, sess, err := agreementSession(get)
+		if err != nil {
+			return nil, nil, err
+		}
+		view, err := sess.ViewTwoPhaseAccord(in.AccordID)
+		if err != nil {
+			return nil, nil, err
+		}
+		return nil, map[string]any{"view": view, "peer_convergence": view.Peers}, nil
+	})
+
+	mcp.AddTool(server, &mcp.Tool{Name: "causal_sod_verify", InputSchema: v3ToolSchema([]string{"bundle"}, map[string]map[string]any{
+		"call":         {"type": "string"},
+		"proof_id":     {"type": "string"},
+		"bundle":       objProp(),
+		"participants": {"type": []string{"array", "null"}, "items": objProp()},
+	}), Description: "Run Nexum v3 CausalSoDProofBundle offline verification fail-closed, persist the verified proof, and optionally transmit via comlink-agreement-v3."}, func(ctx context.Context, _ *mcp.CallToolRequest, in struct {
+		Call         string                   `json:"call,omitempty"`
+		ProofID      string                   `json:"proof_id,omitempty"`
+		Bundle       nex.CausalSoDProofBundle `json:"bundle"`
+		Participants []nex.Public             `json:"participants,omitempty"`
+	}) (*mcp.CallToolResult, any, error) {
+		var p *Phone
+		var sess *agreement.Session
+		var err error
+		participants := in.Participants
+		if in.Call != "" {
+			var peer nex.Public
+			p, sess, peer, _, err = agreementCall(get, in.Call)
+			if err == nil && len(participants) == 0 {
+				participants = []nex.Public{sess.Self(), peer}
+			}
+		} else {
+			p, sess, err = agreementSession(get)
+		}
+		if err != nil {
+			return v3Err(in.Call, err)
+		}
+		rec, raw, err := sess.VerifyAndStoreCausalSoD(in.ProofID, in.Bundle, participants)
+		if err != nil {
+			return v3Err(in.Call, err)
+		}
+		return sendIfCall(ctx, p, in.Call, raw, map[string]any{"verified": true, "record": rec})
+	})
+
+	mcp.AddTool(server, &mcp.Tool{Name: "streaming_report_verify", InputSchema: v3ToolSchema([]string{"worker_pub", "report"}, map[string]map[string]any{
+		"call":         {"type": "string"},
+		"worker_pub":   objProp(),
+		"report":       objProp(),
+		"participants": {"type": []string{"array", "null"}, "items": objProp()},
+	}), Description: "Run strict Nexum v3 StreamingWorkReport (SealSigned) verification fail-closed, persist locally, and optionally transmit via comlink-agreement-v3."}, func(ctx context.Context, _ *mcp.CallToolRequest, in struct {
+		Call         string                  `json:"call,omitempty"`
+		WorkerPub    nex.Public              `json:"worker_pub"`
+		Report       nex.StreamingWorkReport `json:"report"`
+		Participants []nex.Public            `json:"participants,omitempty"`
+	}) (*mcp.CallToolResult, any, error) {
+		var p *Phone
+		var sess *agreement.Session
+		var err error
+		participants := in.Participants
+		if in.Call != "" {
+			var peer nex.Public
+			p, sess, peer, _, err = agreementCall(get, in.Call)
+			if err == nil && len(participants) == 0 {
+				participants = []nex.Public{sess.Self(), peer}
+			}
+		} else {
+			p, sess, err = agreementSession(get)
+		}
+		if err != nil {
+			return v3Err(in.Call, err)
+		}
+		rec, raw, err := sess.VerifyAndStoreStreamingReport(in.WorkerPub, in.Report, participants)
+		if err != nil {
+			return v3Err(in.Call, err)
+		}
+		return sendIfCall(ctx, p, in.Call, raw, map[string]any{"verified": true, "record": rec})
+	})
 }
 
 func fillAgreementView(sess *agreement.Session, protocolID string, out *agreementToolResult) {
@@ -458,7 +837,7 @@ func agreementFailed(call string, err error) (*mcp.CallToolResult, any, error) {
 }
 
 func agreementErrorResult(out agreementToolResult, err error) (*mcp.CallToolResult, any, error) {
-	if out.Agreement.Error == "" && err != nil {
+	if err != nil && out.Agreement.Error == "" {
 		out.Agreement.Error = err.Error()
 	}
 	return &mcp.CallToolResult{IsError: true}, out, nil

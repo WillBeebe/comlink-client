@@ -8,7 +8,7 @@ import (
 	"testing"
 
 	"comlink/internal/delivery"
-	"github.com/WillBeebe/nexum/v2/circuit"
+	"github.com/WillBeebe/nexum/v3/circuit"
 )
 
 func TestNativeTrustBoundaries(t *testing.T) {

@@ -8,7 +8,7 @@ import (
 	"errors"
 	"sync"
 
-	"github.com/WillBeebe/nexum/v2/circuit"
+	"github.com/WillBeebe/nexum/v3/circuit"
 )
 
 const (
@@ -17,12 +17,12 @@ const (
 	// Speech (`say`) never uses chunking and stays strictly <= circuit.MaxText.
 	ChunkMagic = "comlink-agree-chunk-v1\n"
 
-	chunkVersion             = 1
-	SinglePacketMaxBytes     = 60 * 1024 // leaves headroom under circuit.MaxText (64 KiB)
-	ChunkRawSliceBytes       = 42 * 1024 // base64(42 KiB) ~= 56 KiB + JSON header < 60 KiB
-	MaxChunkedAgreementBytes = 2 << 20   // 2 MiB hard cap per agreement envelope
-	MaxChunksPerTransfer     = 52        // 52 * 42 KiB > 2 MiB
-	MaxInFlightChunkTransfers = 4        // bounded RAM per live call
+	chunkVersion              = 1
+	SinglePacketMaxBytes      = 60 * 1024 // leaves headroom under circuit.MaxText (64 KiB)
+	ChunkRawSliceBytes        = 42 * 1024 // base64(42 KiB) ~= 56 KiB + JSON header < 60 KiB
+	MaxChunkedAgreementBytes  = 2 << 20   // 2 MiB hard cap per agreement envelope
+	MaxChunksPerTransfer      = 52        // 52 * 42 KiB > 2 MiB
+	MaxInFlightChunkTransfers = 4         // bounded RAM per live call
 )
 
 var (

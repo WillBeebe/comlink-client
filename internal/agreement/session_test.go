@@ -10,8 +10,8 @@ import (
 	"slices"
 	"testing"
 
-	"github.com/WillBeebe/nexum/v2/adapter"
-	"github.com/WillBeebe/nexum/v2/nex"
+	"github.com/WillBeebe/nexum/v3/adapter"
+	"github.com/WillBeebe/nexum/v3/nex"
 )
 
 func TestLocalProtocolWalkFailureReturnIsNotSuccess(t *testing.T) {

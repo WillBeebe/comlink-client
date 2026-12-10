@@ -19,7 +19,7 @@ import (
 
 	"comlink/internal/delivery"
 	"comlink/internal/introduction"
-	"github.com/WillBeebe/nexum/v2/circuit"
+	"github.com/WillBeebe/nexum/v3/circuit"
 	"github.com/modelcontextprotocol/go-sdk/jsonrpc"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
@@ -67,14 +67,14 @@ func (c *liveTestConnection) Read(ctx context.Context) (jsonrpc.Message, error) 
 }
 
 type mockExchange struct {
-	mu           sync.Mutex
-	roots        map[string]string
-	sessions     map[string]*mcp.ServerSession
-	credentials  map[string]circuit.Credential
-	intro        map[string]*introduction.Signed
-	calls        map[string]circuit.State
-	refuseNext   atomic.Bool
-	tamperIntro  atomic.Bool
+	mu          sync.Mutex
+	roots       map[string]string
+	sessions    map[string]*mcp.ServerSession
+	credentials map[string]circuit.Credential
+	intro       map[string]*introduction.Signed
+	calls       map[string]circuit.State
+	refuseNext  atomic.Bool
+	tamperIntro atomic.Bool
 }
 
 func newMockExchange(roots map[string]string) *mockExchange {

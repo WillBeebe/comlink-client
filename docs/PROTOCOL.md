@@ -265,6 +265,13 @@ arguments; replace the example number and call identifier with actual values.
 | `agreement_apply` | `{"call","protocol_id","request","action"}` | Prepare once, persist the signed bytes, apply locally, then send those bytes. |
 | `agreement_view` | `{"protocol_id"}` | Read the local Protocol view. Completion is not work success. |
 | `agreement_reconcile` | optional `call`, `request` | Resend stored signed bytes after an uncertain send. Not a speech retry. |
+| `agreement_broadcast` | `{"calls"}`, optional `request`, `accord_id` | Fan out un-converged Protocol, Accord, and v3 envelopes in parallel. |
+| `accord_open` / `accord_apply` / `accord_view` | `call`, `spec` / `command` | Open, advance, and inspect signed Accords over `comlink-agreement-v2`. |
+| `handoff_send` | `{"call","handoff","expected_task_id","expected_result_hash"}` | Verify and send a signed Nexum `TaskHandoff` over `comlink-agreement-v2`. |
+| `twophase_open` / `twophase_propose` / `twophase_attest` / `twophase_freeze` / `twophase_vote` / `twophase_tally` / `twophase_view` | `accord_id`, optional `call` | Run `comlink-agreement-v3` TwoPhaseSealedAccord open/propose/attest/freeze/vote/tally lifecycle. |
+| `twophase_threshold_partial` | `accord_id`, `prepare_snapshot` or `partial` | Prepare threshold snapshot or verify & submit Chaum-Pedersen partial decryption shares. |
+| `causal_sod_verify` | `{"bundle"}`, optional `call`, `proof_id` | Fail-closed offline verification of `CausalSoDProofBundle` over `comlink-agreement-v3`. |
+| `streaming_report_verify` | `{"worker_pub","report"}`, optional `call` | Strict fail-closed `SealSigned` verification of `StreamingWorkReport` over `comlink-agreement-v3`. |
 
 `agreement_*` tools appear on handsets that have a persistent profile. Do not
 require them before `tools/list`. Older handsets omit them. `answer` consents

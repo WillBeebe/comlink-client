@@ -11,7 +11,7 @@ import (
 	"comlink/internal/agreement"
 	"comlink/internal/delivery"
 
-	"github.com/WillBeebe/nexum/v2/circuit"
+	"github.com/WillBeebe/nexum/v3/circuit"
 )
 
 func TestReceiveSpeechStaysSpeechAndAgreementHasEmptyText(t *testing.T) {

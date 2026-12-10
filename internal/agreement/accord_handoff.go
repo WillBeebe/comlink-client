@@ -7,8 +7,8 @@ import (
 	"os"
 	"slices"
 
-	"github.com/WillBeebe/nexum/v2/adapter"
-	"github.com/WillBeebe/nexum/v2/nex"
+	"github.com/WillBeebe/nexum/v3/adapter"
+	"github.com/WillBeebe/nexum/v3/nex"
 )
 
 type accordPeerSync struct {

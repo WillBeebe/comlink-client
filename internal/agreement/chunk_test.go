@@ -5,8 +5,8 @@ import (
 	"path/filepath"
 	"testing"
 
-	"github.com/WillBeebe/nexum/v2/circuit"
-	"github.com/WillBeebe/nexum/v2/nex"
+	"github.com/WillBeebe/nexum/v3/circuit"
+	"github.com/WillBeebe/nexum/v3/nex"
 )
 
 func TestChunkSplitAndReassembleAndTamper(t *testing.T) {
@@ -124,12 +124,12 @@ func TestMultiWitnessBlockFastAccordAndHandoffSession(t *testing.T) {
 
 	// 1. Multi-witness (2 witnesses) + block_fast protocol open & propagation.
 	terms := &Terms{
-		Version:           nex.ProtocolVersionV2,
-		DissentPolicy:     "block_fast",
-		WorkByHeight:      20,
-		ReturnByHeight:    40,
-		SuccessArtifacts:  []string{"out"},
-		FailureArtifacts:  []string{"partial"},
+		Version:          nex.ProtocolVersionV2,
+		DissentPolicy:    "block_fast",
+		WorkByHeight:     20,
+		ReturnByHeight:   40,
+		SuccessArtifacts: []string{"out"},
+		FailureArtifacts: []string{"partial"},
 	}
 	resp, openRaw, err := sCoord.OpenMultiWitnessTerms(wPub, []nex.Public{w1Pub, w2Pub}, "dual witness task", "verified artifact", "swarm/mw", "mw-1", terms)
 	if err != nil {
