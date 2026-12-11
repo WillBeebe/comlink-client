@@ -3,7 +3,7 @@ module comlink
 go 1.26.0
 
 require (
-	github.com/WillBeebe/nexum/v3 v3.0.0
+	github.com/WillBeebe/nexum/v3 v3.1.0
 	github.com/modelcontextprotocol/go-sdk v1.4.1
 )
 

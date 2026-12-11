@@ -38,10 +38,10 @@ var (
 func getTestSealedTallyKey(t *testing.T) *nex.SealedTallyKey {
 	t.Helper()
 	v3TestPaillierOnce.Do(func() {
-		v3TestPaillierKey, v3TestPaillierErr = nex.NewSealedTallyKey(1024)
+		v3TestPaillierKey, v3TestPaillierErr = nex.NewSealedTallyKey(3072)
 	})
 	if v3TestPaillierErr != nil {
-		t.Fatalf("NewSealedTallyKey(1024): %v", v3TestPaillierErr)
+		t.Fatalf("NewSealedTallyKey(3072): %v", v3TestPaillierErr)
 	}
 	return v3TestPaillierKey
 }
@@ -307,7 +307,7 @@ func TestV3TwoPhaseThresholdAccordChaumPedersenAndTamper(t *testing.T) {
 	a2ID, a2Pub := newV3TestID(t)
 
 	auths := []nex.Public{a0Pub, a1Pub, a2Pub}
-	dist, err := nex.NewThresholdKeyDistribution(1024, 2, auths)
+	dist, err := nex.NewThresholdKeyDistribution(3072, 2, auths)
 	if err != nil {
 		t.Fatalf("NewThresholdKeyDistribution: %v", err)
 	}
@@ -920,7 +920,7 @@ func TestV3TwoPhaseTallyAntiEquivocationAndCensorshipFailsClosed(t *testing.T) {
 	}
 
 	// Threshold branch equivocation & post-tally late partial check.
-	dist, err := nex.NewThresholdKeyDistribution(1024, 2, []nex.Public{alicePub, bobPub, carolPub})
+	dist, err := nex.NewThresholdKeyDistribution(3072, 2, []nex.Public{alicePub, bobPub, carolPub})
 	if err != nil {
 		t.Fatal(err)
 	}

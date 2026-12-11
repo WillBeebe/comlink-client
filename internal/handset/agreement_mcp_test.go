@@ -213,7 +213,7 @@ func (m *v3TestExchange) handler() http.Handler {
 }
 
 func TestV3MCPToolsOfflineAndEndToEndCircuit(t *testing.T) {
-	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
 	defer cancel()
 
 	mother, err := circuit.NewIdentity()
@@ -246,7 +246,7 @@ func TestV3MCPToolsOfflineAndEndToEndCircuit(t *testing.T) {
 			_ = ServeTransportWithHeight(ctx, cfg, srv.URL+"/mcp", "", "", st, nil, profPath)
 		}()
 		ev := make(chan LiveEvent, 128)
-		mc := mcp.NewClient(&mcp.Implementation{Name: "test-v3-" + suffix, Version: "2.4.0"}, &mcp.ClientOptions{
+		mc := mcp.NewClient(&mcp.Implementation{Name: "test-v3-" + suffix, Version: "2.4.1"}, &mcp.ClientOptions{
 			Capabilities: &mcp.ClientCapabilities{Experimental: map[string]any{
 				EventCapability:     map[string]int{"version": EventVersion},
 				delivery.Capability: map[string]int{"version": delivery.Version},
@@ -276,7 +276,7 @@ func TestV3MCPToolsOfflineAndEndToEndCircuit(t *testing.T) {
 	}
 	waitEvent := func(e ep, kind string) LiveEvent {
 		t.Helper()
-		timer := time.NewTimer(10 * time.Second)
+		timer := time.NewTimer(60 * time.Second)
 		defer timer.Stop()
 		for {
 			select {
@@ -293,8 +293,8 @@ func TestV3MCPToolsOfflineAndEndToEndCircuit(t *testing.T) {
 
 	alice := startEP("a")
 	bob := startEP("b")
-	if got := alice.client.InitializeResult().ServerInfo.Version; got != "2.4.0" {
-		t.Fatalf("MCP ServerInfo.Version = %q, want 2.4.0", got)
+	if got := alice.client.InitializeResult().ServerInfo.Version; got != "2.4.1" {
+		t.Fatalf("MCP ServerInfo.Version = %q, want 2.4.1", got)
 	}
 	callTool(alice, "register", map[string]any{}, false)
 	callTool(bob, "register", map[string]any{}, false)
@@ -342,7 +342,7 @@ func TestV3MCPToolsOfflineAndEndToEndCircuit(t *testing.T) {
 	waitEvent(bob, "agreement")
 
 	// 3. Single-authority TwoPhaseSealedAccord lifecycle via MCP tools over encrypted circuit.
-	tallyKey, err := nex.NewSealedTallyKey(1024)
+	tallyKey, err := nex.NewSealedTallyKey(3072)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -412,7 +412,7 @@ func TestV3MCPToolsOfflineAndEndToEndCircuit(t *testing.T) {
 	}
 
 	// 4. Threshold (2, 2) TwoPhase + Chaum-Pedersen ZK MCP flow + tampered partial rejection.
-	dist, err := nex.NewThresholdKeyDistribution(1024, 2, []nex.Public{alice.pub, bob.pub})
+	dist, err := nex.NewThresholdKeyDistribution(3072, 2, []nex.Public{alice.pub, bob.pub})
 	if err != nil {
 		t.Fatal(err)
 	}
