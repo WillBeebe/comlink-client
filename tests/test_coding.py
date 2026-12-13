@@ -42,12 +42,17 @@ class CodingTests(unittest.TestCase):
                 body=dict(model='fixture-model',input=[{'role':'user','content':json.dumps({'events':[{'type':'say','text':'fixture'}]})}],tools=[{'type':'function','name':'shell'}],stream=True,store=True,max_output_tokens=999999)
                 def post(path,token):
                     req=Request(gate.url+path,data=json.dumps(body).encode(),headers={'Content-Type':'application/json','Authorization':'Bearer '+token})
-                    return urlopen(req,timeout=10).read()
-                with self.assertRaises(HTTPError):post('/responses','wrong')
-                with self.assertRaises(HTTPError):post('/other',gate.token)
+                    with urlopen(req,timeout=10) as response:
+                        return response.read()
+                def expect_refusal(path, token):
+                    with self.assertRaises(HTTPError) as raised:
+                        post(path, token)
+                    raised.exception.close()
+                expect_refusal('/responses','wrong')
+                expect_refusal('/other',gate.token)
                 self.assertEqual(Provider.requests,0)
                 self.assertIn(b'response.completed',post('/responses',gate.token))
-                with self.assertRaises(HTTPError):post('/responses',gate.token)
+                expect_refusal('/responses',gate.token)
                 self.assertEqual(Provider.requests,1)
             self.assertFalse(gate.process.is_alive())
         finally:server.shutdown();server.server_close()
