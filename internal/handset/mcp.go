@@ -61,7 +61,7 @@ func serveProviderWithRefresh(ctx context.Context, provider func(context.Context
 	var phone *Phone
 	var agreements *agreement.Session
 	var mu sync.Mutex
-	events := make(chan Event, max(64, defaultMaxCalls*2))
+	events := make(chan Event, max(2048, defaultMaxCalls*32))
 	var eventMu sync.Mutex
 	acceptEvents := true
 	transport := &eventTransport{Transport: base}

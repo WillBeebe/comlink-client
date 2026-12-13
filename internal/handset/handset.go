@@ -145,6 +145,23 @@ func (t authTransport) RoundTrip(r *http.Request) (*http.Response, error) {
 	}
 	return response, err
 }
+func newHandsetHTTPTransport(maxCalls int) *http.Transport {
+	transport := http.DefaultTransport.(*http.Transport).Clone()
+	idlePerHost := maxCalls * 2
+	if idlePerHost < 32 {
+		idlePerHost = 32
+	}
+	if idlePerHost > 256 {
+		idlePerHost = 256
+	}
+	transport.MaxIdleConnsPerHost = idlePerHost
+	if transport.MaxIdleConns < idlePerHost*2 {
+		transport.MaxIdleConns = idlePerHost * 2
+	}
+	transport.IdleConnTimeout = 90 * time.Second
+	return transport
+}
+
 func Connect(ctx context.Context, cfg Config, endpoint, token, ca string, notify func(Event)) (*Phone, error) {
 	return ConnectWithOptions(ctx, cfg, endpoint, token, ca, notify, ConnectOptions{})
 }
@@ -174,7 +191,7 @@ func ConnectWithOptions(ctx context.Context, cfg Config, endpoint, token, ca str
 	if e != nil || u.User != nil || u.RawQuery != "" || u.Fragment != "" || u.Path != "/mcp" || (u.Scheme != "https" && (u.Scheme != "http" || !net.ParseIP(u.Hostname()).IsLoopback())) {
 		return nil, errors.New("HTTPS /mcp endpoint required (HTTP only on loopback)")
 	}
-	transport := http.DefaultTransport.(*http.Transport).Clone()
+	transport := newHandsetHTTPTransport(maxCalls)
 	transport.TLSClientConfig = &tls.Config{MinVersion: tls.VersionTLS13}
 	if ca != "" {
 		raw, e := os.ReadFile(ca)
