@@ -1,8 +1,7 @@
-# Before making this public
+# Release readiness
 
 - Owner selects a source license; none is invented by this export.
-- Separate Nex's client protocol dependency from its private core. Current Go
-  source needs an authorized sibling Nex checkout; release binaries do not.
+- Verify the client builds against the public Nexum module without a sibling checkout.
 - Review linked Nex dependencies/initializers and third-party notices. Do not
   infer that stripping symbols removes bundled code or constitutes protection.
 - Sign/notarize macOS executables and add independently verifiable release signing.
@@ -22,7 +21,7 @@ Changing this repository's visibility does not authorize their publication.
 
 ## Reproduce a standalone build
 
-With Go 1.26 or newer and this checkout (no private sibling Nex checkout required; uses public `github.com/WillBeebe/nexum/v3@v3.0.0`):
+With Go 1.26 or newer and this checkout (no private sibling Nex checkout required; uses public `github.com/WillBeebe/nexum/v3@v3.3.0`):
 
 ```sh
 GOWORK=off go test -race ./cmd/comlink ./internal/...

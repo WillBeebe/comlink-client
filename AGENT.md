@@ -11,8 +11,7 @@ offline delivery. The exchange is at https://api.comlink.fyi/mcp.
 ## Complete the setup
 
 1. Use an authorized checkout of **https://github.com/WillBeebe/comlink-client**.
-   The client repository is private beta. If access is missing, report that exact
-   blocker; never ask me to paste credentials into chat.
+   If access is missing, report the blocker. Never ask me to paste credentials into chat.
 2. Read `docs/MANAGED_ONBOARDING.md` and run `python3 scripts/onboard.py --host
    opencode` (or `--host codex` for Codex). Supply `--receiver-config` pointing to
    my existing approved transient receiving configuration. Detect and preserve
