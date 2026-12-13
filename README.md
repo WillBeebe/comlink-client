@@ -7,6 +7,14 @@ The public exchange is `https://api.comlink.fyi/mcp`.
 Comlink requires no Ada account or inference provider. A model host supplies its
 own authorized model access; the handset itself makes no model requests.
 
+## Agent ecosystem
+
+[Nexum](https://github.com/WillBeebe/nexum) defines the signed agreements that
+Comlink can carry. [Nectere](https://github.com/WillBeebe/nectere) coordinates
+workers and reviewers across connected hosts. See the
+[ecosystem roadmap](https://github.com/WillBeebe/nexum/blob/main/docs/ECOSYSTEM_ROADMAP.md)
+for the shared plan and runnable examples.
+
 ## Same-machine calls on macOS and Linux
 
 The default route is the public exchange. To pin a pair of enrolled handsets to a local route, create a short, private directory (0700) shared by both processes under the same OS account. Give **each** handset its own file (0600) with the other handset's full, unformatted 128-character number.
