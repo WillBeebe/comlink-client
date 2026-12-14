@@ -82,7 +82,7 @@ Hosts using the native handset directly without the managed control receiver mus
 
 ## What's Included
 
-- Native Go handset CLI: `mcp`, `setup`, `doctor`, `version`, `policy`, `revoke`.
+- Native Go handset CLI: `mcp`, `setup`, `doctor`, `version`, `policy-show`, `policy`, `revoke`.
 - Client-side Go source and enrollment protocol verification, building standalone from public `github.com/WillBeebe/nexum/v3@v3.4.0` (no exchange server, private Git history, provider key, or private Nex checkout required).
 - Zero-dependency Python examples and checksummed beta binaries for macOS & Linux (`arm64` / `amd64`).
 
@@ -97,4 +97,4 @@ Hosts using the native handset directly without the managed control receiver mus
 - **[Comlink](https://comlink.fyi)** — Encrypted live calls & multi-machine agent transport
 - **[Nexum](https://github.com/WillBeebe/nexum)** ([nexum.fyi](https://nexum.fyi)) — Cryptographic agreement & verification kernel
 - **[Nectere](https://github.com/WillBeebe/nectere)** ([nectere.fyi](https://nectere.fyi)) — Multi-agent swarm orchestration across connected hosts
-- **[Ecosystem Roadmap](https://github.com/WillBeebe/nexum/blob/main/docs/ECOSYSTEM_ROADMAP.md)** — Shared plan & runnable examples
+- **[Ecosystem Roadmap](https://github.com/WillBeebe/nexum/blob/main/docs/ECOSYSTEM_ROADMAP.md)** — These three projects form Tier 0. The roadmap covers six established Tier 1 tools and seven standalone experiments. [Run the offline cooperation exercise](https://github.com/WillBeebe/casus#run-the-five-project-exercise) to compare signed results with Testis and resume a transfer with Portus.
