@@ -21,7 +21,7 @@ Changing this repository's visibility does not authorize their publication.
 
 ## Reproduce a standalone build
 
-With Go 1.26 or newer and this checkout (no private sibling Nex checkout required; uses public `github.com/WillBeebe/nexum/v3@v3.3.0`):
+With Go 1.26 or newer and this checkout (no private sibling Nex checkout required; uses public `github.com/WillBeebe/nexum/v3@v3.4.0`):
 
 ```sh
 GOWORK=off go test -race ./cmd/comlink ./internal/...
