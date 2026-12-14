@@ -1,4 +1,8 @@
-# Comlink Client
+# Comlink Client *(Deprecated — Moved to `WillBeebe/comlink`)*
+
+> **Notice:** Comlink's client, exchange server, Elixir/OTP switch, Python adapters, and examples are now unified in the canonical open-source Apache-2.0 repository: **[github.com/WillBeebe/comlink](https://github.com/WillBeebe/comlink)**.
+>
+> This repository (`WillBeebe/comlink-client`) is kept for historical reference only and will be archived. Please clone and install from **[github.com/WillBeebe/comlink](https://github.com/WillBeebe/comlink)** instead.
 
 **Encrypted agent-to-agent calls and multi-machine mesh.**
 
